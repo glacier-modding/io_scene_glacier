@@ -65,7 +65,10 @@ class PrimType(enum.IntEnum):
 
 
 class PrimMeshClothId:
-    """Bitfield defining properties of the cloth data. Most bits are unknown."""
+    """
+    Which cloth a mesh belongs to. Cloth cages have bit 0x80 set (usually 0xC0 + the cage's number in the low
+    6 bits); meshes that follow cloth cages have their group id (1 to 32). See cloth.py
+    """
 
     def __init__(self, value):
         self.bitfield = value
@@ -741,7 +744,7 @@ class PrimSubMesh:
         br.seek(collision_offset)
         self.collision.read(br)
 
-        # The format of the cloth data isn't known, it's kept as it is
+        # The cloth block is kept as bytes here, cloth.py reads and writes what is in it
         if cloth_offset != 0:
             br.seek(cloth_offset)
             self.cloth = ClothData()
@@ -962,9 +965,11 @@ class BoneIndices:
         br.align(16)
 
 
-# needs additional research
 class ClothData:
-    """Class to store data about cloth"""
+    """
+    The cloth block of a sub-mesh, as bytes: a cage's settings, constraints and mask (sized), or 20 bytes per
+    vertex of a mesh that follows cages. cloth.py reads and writes what is in it
+    """
 
     def __init__(self):
         self.size = 0
