@@ -20,6 +20,8 @@ from .bl_import_prim import IMPORTED_VERTEX_INDEX, IMPORTED_POSITION, IMPORTED_F
 HEADER_FLAGS_WRITTEN_FROM_PROPERTIES = 0x1 | 0x2 | 0x4 | 0x8 | 0x200
 HEADER_FLAG_HAS_FRAMES = 0x2
 HEADER_FLAG_HIGH_RESOLUTION = 0x200
+# has bones, has frames, weighted, use bounds: as in the game's weighted prims
+HEADER_FLAGS_WEIGHTED = 0x10B
 FRAME_TURN_EPSILON = 1e-6
 
 
@@ -70,6 +72,21 @@ def save_prim(
                 if not os.path.exists(export_dir):
                     os.system('mkdir "' + export_dir.decode() + '"')
         mesh_obs = [o for o in collection.all_objects if o.type == "MESH"]
+
+        bone_lookup = None
+        if is_weighted(collection, mesh_obs):
+            bone_lookup = get_bone_lookup(mesh_obs)
+            if bone_lookup is None:
+                BlenderUI.MessageBox(
+                    'The meshes in "%s" need an Armature modifier with the armature '
+                    "imported from their BoneRig (BORG)" % collection.name,
+                    "Exporting error",
+                    "ERROR",
+                )
+                return {"CANCELLED"}
+            if prim.header.bone_rig_resource_index < 0:
+                prim.header.bone_rig_resource_index = 0
+
         for ob in mesh_obs:
             if (
                 not ob.name.startswith("BoxCollider")
@@ -78,7 +95,11 @@ def save_prim(
                 and not ob.name.startswith("ConvexMeshCollider")
                 and not ob.name.startswith("TriangleMeshCollider")
             ):
-                prim_obj = format.PrimMesh()
+                if bone_lookup is None:
+                    prim_obj = format.PrimMesh()
+                else:
+                    prim_obj = format.PrimMeshWeighted()
+                    prim_obj.prim_object.sub_type = format.PrimObjectSubtype.Weighted
                 mesh_backup = ob.data.copy()
                 triangulate_object(ob)
 
@@ -111,12 +132,15 @@ def save_prim(
                     material_jsons,
                     hash_list_entries,
                     export_scene,
+                    bone_lookup,
                 )
                 if material_id != -1:
                     prim_obj.prim_object.material_id = material_id
 
                 if prim_obj.sub_mesh is None:
                     return {"CANCELLED"}
+                if bone_lookup is not None:
+                    prim_obj.build_bone_tables()
                 # Set subMesh properties
                 if len(prim_obj.sub_mesh.vertexBuffer.vertices) > 100000:
                     prim_obj.prim_object.properties.setHighResolution()
@@ -162,9 +186,10 @@ def save_prim(
                 prim.header.object_table.append(prim_obj)
                 ob.data = mesh_backup
 
-        prim.header.property_flags = format.PrimObjectHeaderPropertyFlags(
-            header_property_flags(collection, prim.header.object_table)
-        )
+        flags = header_property_flags(collection, prim.header.object_table)
+        if bone_lookup is not None:
+            flags |= HEADER_FLAGS_WEIGHTED
+        prim.header.property_flags = format.PrimObjectHeaderPropertyFlags(flags)
 
         if export_scene:
             geom_ioi_path = (
@@ -332,18 +357,44 @@ def save_prim_sub_mesh(
     material_jsons,
     hash_list_entries,
     export_scene,
+    bone_lookup=None,
 ):
     """
     Export a blender mesh to a PrimSubMesh
     Returns a PrimSubMesh
+    bone_lookup maps vertex group names to BORG bone indices, for weighted meshes
     """
-    if len(blender_obj.modifiers) == 0:
-        mesh = blender_obj.to_mesh()
-    else:
-        depsgraph = bpy.context.evaluated_depsgraph_get()
-        mesh_owner = blender_obj.evaluated_get(depsgraph)
-        mesh = mesh_owner.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+    # The armature only poses the mesh, the prim stores it unposed
+    armature_modifiers = [
+        m for m in blender_obj.modifiers if m.type == "ARMATURE" and m.show_viewport
+    ]
+    for modifier in armature_modifiers:
+        modifier.show_viewport = False
+    try:
+        if len(blender_obj.modifiers) == 0:
+            mesh = blender_obj.to_mesh()
+        else:
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            mesh_owner = blender_obj.evaluated_get(depsgraph)
+            mesh = mesh_owner.to_mesh(
+                preserve_all_data_layers=True, depsgraph=depsgraph
+            )
+    finally:
+        for modifier in armature_modifiers:
+            modifier.show_viewport = True
     prim_mesh = format.PrimSubMesh()
+
+    vertex_influences = None
+    if bone_lookup is not None:
+        group_bone = {
+            vg.index: bone_lookup[vg.name]
+            for vg in blender_obj.vertex_groups
+            if vg.name in bone_lookup
+        }
+        vertex_influences = [
+            [(group_bone[g.group], g.weight) for g in v.groups if g.group in group_bone]
+            for v in mesh.vertices
+        ]
 
     if blender_obj.data.uv_layers:
         uvmap = blender_obj.data.uv_layers.active.name
@@ -503,7 +554,19 @@ def save_prim_sub_mesh(
         if len(mesh.uv_layers):
             vertex.uv = [uvs[tex_coord_i, i] for tex_coord_i in range(len(mesh.uv_layers))]
         vertex.color = np.round(colors[i] * 255).astype("uint8").tolist()
+        if vertex_influences is not None:
+            format.PrimMeshWeighted.pack_weights(
+                vertex, vertex_influences[blender_idxs[i]]
+            )
         prim_mesh.vertexBuffer.vertices[i] = vertex
+
+    if vertex_influences is not None:
+        unweighted = sum(1 for influences in vertex_influences if not influences)
+        if unweighted:
+            print(
+                '"%s": %d vertices have no bone weights, they follow the root bone'
+                % (blender_obj.name, unweighted)
+            )
 
     prim_mesh.collision.tri_per_chunk = max_tris_per_chunk
 
@@ -964,6 +1027,41 @@ def rotations_between(a, b):
     k[:, 1, 0], k[:, 2, 0], k[:, 2, 1] = v[:, 2], -v[:, 1], v[:, 0]
     scale = (1 / (1 + np.clip(c, -0.999999, None)))[:, None, None]
     return np.eye(3)[None] + k + k @ k * scale
+
+
+def is_weighted(collection, objects):
+    """A collection exports as a weighted prim if it was imported as one or is rigged"""
+    if collection.prim_collection_properties.is_weighted:
+        return True
+    return any(
+        m.type == "ARMATURE" and m.object for ob in objects for m in ob.modifiers
+    )
+
+
+def get_bone_lookup(objects):
+    """
+    Returns the BORG bone index of every bone name, from the armature the meshes are bound to.
+    None when there is no such armature
+    """
+    armatures = [
+        m.object
+        for ob in objects
+        for m in ob.modifiers
+        if m.type == "ARMATURE" and m.object and m.object.type == "ARMATURE"
+    ]
+    for arma in armatures:
+        order = arma.data.get("glacier_bone_order")
+        if order:
+            return {name: i for i, name in enumerate(order)}
+
+    # Meshes imported with a BoneRig have a vertex group for every bone, in BORG order
+    for arma in armatures:
+        bone_names = {bone.name for bone in arma.data.bones}
+        for ob in objects:
+            names = [vg.name for vg in ob.vertex_groups]
+            if len(names) == len(bone_names) and set(names) == bone_names:
+                return {name: i for i, name in enumerate(names)}
+    return None
 
 
 def get_positions(mesh, matrix):

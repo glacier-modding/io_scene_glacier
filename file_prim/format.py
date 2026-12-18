@@ -1,5 +1,25 @@
 import enum
+import io
 import sys
+
+
+def write_shared(br, kind, write):
+    """
+    Writes a block once per file: meshes with identical blocks (like the LODs of a mesh)
+    point at the same data, as in the game's files. Returns the block's offset.
+    """
+    block = type(br)(io.BytesIO())
+    write(block)
+    data = block.file.getvalue()
+    if not hasattr(br, "shared_blocks"):
+        br.shared_blocks = {}
+    offset = br.shared_blocks.get((kind, data))
+    if offset is None:
+        offset = br.tell()
+        br.writeHex(data)
+        br.shared_blocks[(kind, data)] = offset
+    return offset
+
 
 """
 The RenderPrimitive format:
@@ -264,6 +284,13 @@ class PrimMesh:
         self.tex_scale_bias = br.readFloatVec(4)
 
         self.cloth_id = PrimMeshClothId(br.readUInt())
+        self.read_bounds = (
+            list(self.prim_object.min),
+            list(self.prim_object.max),
+            list(self.pos_scale),
+            list(self.pos_bias),
+            list(self.tex_scale_bias),
+        )
 
         old_offset = br.tell()
         br.seek(sub_mesh_table_offset)
@@ -299,6 +326,14 @@ class PrimMesh:
         bb = self.calc_bounds(self.sub_mesh)
         bb_min = bb[0]
         bb_max = bb[1]
+
+        # Unchanged meshes keep the exact values they were read with
+        stored = getattr(self, "read_bounds", None)
+        if inside_bounds(bb, stored) and inside_bounds(self.sub_mesh.calc_UVbb(), uv_bounds(stored[4])):
+            self.prim_object.min, self.prim_object.max = list(stored[0]), list(stored[1])
+            self.pos_scale, self.pos_bias = list(stored[2]), list(stored[3])
+            self.tex_scale_bias = list(stored[4])
+            return
 
         # set bounding box
         self.prim_object.min = bb_min
@@ -377,6 +412,22 @@ def uv_bb_fits(bb_uv_min, bb_uv_max, tex_scale_bias):
     return True
 
 
+def inside_bounds(computed, stored):
+    """True when computed bounds [min, max] lie inside stored bounds"""
+    if stored is None:
+        return False
+    for lo, hi, slo, shi in zip(computed[0], computed[1], stored[0], stored[1]):
+        tolerance = 1e-4 * max(shi - slo, 1e-3) + 1e-6 * max(abs(slo), abs(shi))
+        if lo < slo - tolerance or hi > shi + tolerance:
+            return False
+    return True
+
+
+def uv_bounds(tex_scale_bias):
+    scale, bias = tex_scale_bias[0:2], tex_scale_bias[2:4]
+    return [[b - s for s, b in zip(scale, bias)], [b + s for s, b in zip(scale, bias)]]
+
+
 class PrimMeshWeighted(PrimMesh):
     """A different variant of PrimMesh. In addition to PrimMesh it also stores bone data"""
 
@@ -387,6 +438,71 @@ class PrimMeshWeighted(PrimMesh):
         self.copy_bones = 0
         self.bone_indices = BoneIndices()
         self.bone_info = BoneInfo()
+
+    MAX_INFLUENCES = 6
+
+    @staticmethod
+    def pack_weights(vertex, influences):
+        """
+        Stores up to 6 (bone index, weight) influences on a vertex the way the game does:
+        heaviest first, as bytes that add up to 255, unused slots zeroed
+        """
+        influences = sorted(
+            ((b, w) for b, w in influences if w > 0), key=lambda x: -x[1]
+        )[: PrimMeshWeighted.MAX_INFLUENCES]
+        if not influences:
+            influences = [(0, 1.0)]
+        total = sum(w for _, w in influences)
+        exact = [w * 255 / total for _, w in influences]
+        quantized = [round(x) for x in exact]
+        # make the bytes add up to 255, adjusting the ones rounding moved the most
+        while sum(quantized) != 255:
+            step = 1 if sum(quantized) < 255 else -1
+            i = max(range(len(exact)), key=lambda i: (exact[i] - quantized[i]) * step)
+            quantized[i] += step
+        packed = sorted(
+            ((b, q) for (b, _), q in zip(influences, quantized) if q > 0),
+            key=lambda x: -x[1],
+        )
+        slots = packed + [(0, 0)] * (PrimMeshWeighted.MAX_INFLUENCES - len(packed))
+        vertex.joint = [[b for b, _ in slots[0:4]], [b for b, _ in slots[4:6]] + [0, 0]]
+        vertex.weight = [
+            [q / 255 for _, q in slots[0:4]],
+            [q / 255 for _, q in slots[4:6]] + [0, 0],
+        ]
+
+    def build_bone_tables(self):
+        """
+        Builds the bone info and bone indices from the vertex weights, the way the game does:
+        every triangle is listed under the main bone (first slot) of each of its vertices
+        """
+        vertices = self.sub_mesh.vertexBuffer.vertices
+        main_bone = [v.joint[0][0] for v in vertices]
+        indices = self.sub_mesh.indices
+        triangles = [indices[i : i + 3] for i in range(0, len(indices) - 2, 3)]
+
+        bones = sorted({main_bone[v] for t in triangles for v in t})
+        lists = {b: [] for b in bones}
+        for t in triangles:
+            for b in sorted({main_bone[v] for v in t}):
+                lists[b].extend(t)
+
+        self.bone_info = BoneInfo()
+        data = [0, 0]  # total count, as a uint
+        for local, bone in enumerate(bones):
+            if bone > 254:
+                raise ValueError("Bone index %d is too high for a weighted mesh" % bone)
+            self.bone_info.bone_remap[bone] = local
+            data.append(len(lists[bone]) + 1)
+            entry = BoneAccel()
+            entry.offset = len(data)
+            entry.num_indices = len(lists[bone])
+            self.bone_info.accel_entries.append(entry)
+            data.extend(lists[bone])
+        data[0], data[1] = len(data) & 0xFFFF, len(data) >> 16
+        self.bone_info.total_size = 4 + 256 + 8 * len(bones)
+        self.bone_indices = BoneIndices()
+        self.bone_indices.bone_indices = data
 
     def read(self, br, flags):
         super().read(br, flags)
@@ -406,23 +522,13 @@ class PrimMeshWeighted(PrimMesh):
         self.bone_info.read(br)
 
     def write(self, br, flags):
-        sub_mesh_offset = self.sub_mesh.write(br, self.prim_mesh, flags)
+        self.update()
+        sub_mesh_offset = self.sub_mesh.write(br, self, flags)
 
-        bone_info_offset = br.tell()
-        self.bone_info.write(br)
-
-        bone_indices_offset = br.tell()
-        self.bone_indices.write(br)
+        bone_info_offset = write_shared(br, "bone info", self.bone_info.write)
+        bone_indices_offset = write_shared(br, "bone indices", self.bone_indices.write)
 
         header_offset = br.tell()
-
-        bb = self.sub_mesh.calc_bb()
-
-        # set bounding box
-        self.prim_object.min = bb[0]
-        self.prim_object.max = bb[1]
-
-        self.update()
         self.prim_object.write(br)
 
         br.writeUInt(sub_mesh_offset)
@@ -511,7 +617,7 @@ class VertexBuffer:
                 )
 
         if not mesh.prim_object.properties.useColor1() or flags.isWeightedObject():
-            if not sub_mesh_flags.useColor1():
+            if not sub_mesh_flags.useColor1() or flags.isWeightedObject():
                 for vertex in self.vertices:
                     vertex.color = br.readUByteVec(4)
             else:
@@ -609,8 +715,9 @@ class PrimSubMesh:
         indices_offset = br.readUInt()
         collision_offset = br.readUInt()
         cloth_offset = br.readUInt()
-        self.num_vertices = num_vertices
         self.num_uvchannels = num_uvchannels = br.readUInt()
+        self.num_vertices = num_vertices
+        self.read_bounds = (list(self.prim_object.min), list(self.prim_object.max))
 
         # detour for vertices
         br.seek(vertices_offset)
@@ -634,7 +741,7 @@ class PrimSubMesh:
         br.seek(collision_offset)
         self.collision.read(br)
 
-        # cloth data is passed through unchanged for round tripping
+        # The format of the cloth data isn't known, it's kept as it is
         if cloth_offset != 0:
             br.seek(cloth_offset)
             self.cloth = ClothData()
@@ -643,36 +750,54 @@ class PrimSubMesh:
             self.cloth = -1
 
     def write(self, br, mesh, flags: PrimObjectHeaderPropertyFlags):
-        index_offset = br.tell()
-        for index in self.indices:
-            br.writeUShort(index)
+        def write_indices(b):
+            for index in self.indices:
+                b.writeUShort(index)
+            b.align(16)
 
-        br.align(16)
-        vert_offset = br.tell()
-        self.vertexBuffer.write(br, mesh, self.prim_object.properties, flags)
+        def write_vertices(b):
+            self.vertexBuffer.write(b, mesh, self.prim_object.properties, flags)
+            b.align(16)
 
-        br.align(16)
-        coll_offset = br.tell()
-        self.collision.write(br)
+        def write_cloth(b):
+            self.cloth.write(b, mesh)
+            b.align(16)
 
-        br.align(16)
+        def write_collision(b):
+            self.collision.write(b)
+            b.align(16)
 
+        index_offset = write_shared(br, "indices", write_indices)
+        vert_offset = write_shared(br, "vertices", write_vertices)
+        cloth_offset = 0
         if self.cloth != -1:
-            cloth_offset = br.tell()
-            self.cloth.write(br, mesh)
-            br.align(16)
-        else:
-            cloth_offset = 0
+            cloth_offset = write_shared(br, "cloth", write_cloth)
+        coll_offset = write_shared(br, "collision", write_collision)
+        header_offset = write_shared(
+            br,
+            "submesh",
+            lambda b: self.write_header(
+                b, mesh, index_offset, vert_offset, coll_offset, cloth_offset
+            ),
+        )
 
-        header_offset = br.tell()
+        def write_table(b):
+            b.writeUInt(header_offset)
+            b.writeUInt(0)  # padding
+            b.writeUInt64(0)  # padding
+
+        return write_shared(br, "submesh table", write_table)
+
+    def write_header(self, br, mesh, index_offset, vert_offset, coll_offset, cloth_offset):
         # IOI uses a cleared primMesh object. so let's clear it here as well
         self.prim_object.lodmask = 0x0
         self.prim_object.wire_color = 0x0
 
-        # TODO: optimze this away
         bb = mesh.calc_bounds(self)
-        self.prim_object.min = bb[0]
-        self.prim_object.max = bb[1]
+        stored = getattr(self, "read_bounds", None)
+        self.prim_object.min, self.prim_object.max = (
+            stored if inside_bounds(bb, stored) else (bb[0], bb[1])
+        )
         self.prim_object.write(br)
 
         num_vertices = len(self.vertexBuffer.vertices)
@@ -692,14 +817,7 @@ class PrimSubMesh:
             num_uvchannels = 0
 
         br.writeUInt(num_uvchannels)
-
         br.align(16)
-
-        obj_table_offset = br.tell()
-        br.writeUInt(header_offset)
-        br.writeUInt(0)  # padding
-        br.writeUInt64(0)  # padding
-        return obj_table_offset
 
     def calc_bb(self):
         bb_max = [-sys.float_info.max] * 3
@@ -945,12 +1063,7 @@ class PrimObjectHeader:
             if obj is not None:
                 obj_offsets.append(obj.write(br, self.property_flags))
 
-                if self.property_flags.isWeightedObject():
-                    self.append_bb(
-                        obj.prim_mesh.prim_object.min, obj.prim_mesh.prim_object.max
-                    )
-                else:
-                    self.append_bb(obj.prim_object.min, obj.prim_object.max)
+                self.append_bb(obj.prim_object.min, obj.prim_object.max)
 
         obj_table_offset = br.tell()
         for offset in obj_offsets:

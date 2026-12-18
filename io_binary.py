@@ -194,8 +194,8 @@ class BinaryReader:
             value = int(round(((vec[i] - bias[i]) * 0x7FFF) / scale[i]))
             if value > 0x7FFF:
                 value = 0x7FFF
-            elif value < -0x7FFF:
-                value = -0x7FFF
+            elif value < -0x8000:
+                value = -0x8000
             self.writeShort(value)
 
     def writeUByteQuantizedVec(self, vec):

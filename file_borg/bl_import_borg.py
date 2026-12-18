@@ -298,5 +298,10 @@ def load_borg(operator, context, filepath):
         pose_bone.scale = s
 
     amt = blender_arma.data
+    # Weighted meshes refer to bones by their index in the BORG
+    amt["glacier_bone_order"] = [
+        getattr(bones[i], "bl_bone_name", bones[i].name.decode("utf-8"))
+        for i in range(len(bones))
+    ]
     bpy.data.objects.remove(blender_arma)
     return amt
