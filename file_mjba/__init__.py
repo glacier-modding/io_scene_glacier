@@ -1,100 +1,38 @@
+import os
+
 import bpy
-from .GlacierEngine import GlacierEngine
-from .. import BlenderUI
+from bpy.props import BoolProperty, PointerProperty, StringProperty
+from bpy.types import Operator, Panel, PropertyGroup
+from bpy_extras.io_utils import ExportHelper, ImportHelper
 
-from bpy.props import (
-    StringProperty,
-    BoolProperty,
-    BoolVectorProperty,
-    PointerProperty,
-)
-from bpy.types import (
-    Panel,
-    Operator,
-    PropertyGroup,
-)
+from .format import MjbaError
 
 # ------------------------------------------------------------------------
-#    Global Animation Object
-# ------------------------------------------------------------------------
-
-glacier_engine = GlacierEngine()
-
-
-# ------------------------------------------------------------------------
-#    Scene Properties
+#    Properties
 # ------------------------------------------------------------------------
 
 
-class MyProperties(PropertyGroup):
-    mjbaimport_path: StringProperty(
-        name="MJBA Import Path",
-        description="Path to the MJBA file to import",
-        default="",
-        maxlen=1024,
+class MjbaSettings(PropertyGroup):
+    mrtr_path: StringProperty(
+        name="Rig (MRTR)",
+        description="The MRTR that the animation was made for. Leave empty to look for it "
+        "in the folder of the MJBA, or in a MRTR folder next to that",
         subtype="FILE_PATH",
     )
 
-    mjbaexport_path: StringProperty(
-        name="MJBA Export Path",
-        description="Choose where to save the MJBA file",
-        default="",
-        maxlen=1024,
+    original_path: StringProperty(
+        name="Original (MJBA)",
+        description="The game animation that is replaced, everything that Blender can't "
+        "edit is copied from it. Leave empty to use the last imported MJBA",
         subtype="FILE_PATH",
     )
 
-    mrtrimport_path: StringProperty(
-        name="MRTR Import Path",
-        description="Path to the MRTR file to import",
-        default="",
-        maxlen=1024,
-        subtype="FILE_PATH",
-    )
 
-    mrtrexport_path: StringProperty(
-        name="MRTR Export Path",
-        description="Choose where to save the MRTR file",
-        default="",
-        maxlen=1024,
-        subtype="FILE_PATH",
-    )
-
-    mjba_hash: StringProperty(
-        name="MJBA Hash/Path",
-        description="Hash or path of the MJBA file",
-        default="",
-        maxlen=1024,
-    )
-
-    mrtr_dependencyhash: StringProperty(
-        name="MRTR Hash/Path",
-        description="Specify the hash or path to a MRTR resource",
-        default="[assembly:/geometry/characters/_export_rigs/biped~~.xml].pc_rtr",
-        maxlen=1024,
-    )
-
-    atmd_dependencyhash: StringProperty(
-        name="ATMD Hash/Path",
-        description="Specify a hash or path to a ATMD resource",
-        default="",
-        maxlen=1024,
-    )
-
-    mjba_worldtransform: BoolProperty(
-        name="World Transform",
-        description="Toggle whether World Transform is applied to the animation",
-        default=False,
-    )
-
-    meshpicker: PointerProperty(
-        name="Mesh Picker", description="Choose a mesh", type=bpy.types.Object
-    )
-
-    animationpicker: PointerProperty(
-        name="Animation Picker",
-        description="Choose an animation",
-        type=bpy.types.Action,
-    )
+def active_armature(context):
+    obj = context.object
+    if obj is not None and obj.type == "MESH":
+        obj = obj.find_armature()
+    return obj if obj is not None and obj.type == "ARMATURE" else None
 
 
 # ------------------------------------------------------------------------
@@ -102,85 +40,114 @@ class MyProperties(PropertyGroup):
 # ------------------------------------------------------------------------
 
 
-class Glacier_ImportMJBA(Operator):
-    bl_label = "Import MJBA/MRTR"
-    bl_idname = "glacier.importmjba"
+class ImportMJBA(Operator, ImportHelper):
+    """Load an animation from a .mjba file on the selected armature"""
+
+    bl_idname = "import_anim.mjba"
+    bl_label = "Import MJBA Animation"
+    bl_options = {"UNDO"}
+    filename_ext = ".MJBA"
+    filter_glob: StringProperty(default="*.mjba", options={"HIDDEN"})
+
+    keep_lengths: BoolProperty(
+        name="Keep Bone Lengths",
+        description="Keep the proportions of the armature, instead of using those of the "
+        "animation's rig",
+        default=True,
+    )
+
+    root_motion: BoolProperty(
+        name="Root Motion",
+        description="Move the armature object along the path of the animation",
+        default=True,
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return active_armature(context) is not None
 
     def execute(self, context):
-        scene = context.scene
-        mytool = scene.my_tool
-        if mytool.mjbaimport_path == "" or mytool.mrtrimport_path == "":
-            BlenderUI.MessageBox(
-                "You must import an MJBA and it's corresponding MRTR!", icon="ERROR"
+        from . import bl_animation
+
+        try:
+            warnings = bl_animation.import_animation(
+                context,
+                active_armature(context),
+                self.filepath,
+                bpy.path.abspath(context.scene.glacier_mjba.mrtr_path),
+                self.keep_lengths,
+                self.root_motion,
             )
-            return {"FINISHED"}
-        if mytool.meshpicker == None:
-            BlenderUI.MessageBox("No object selected!", icon="ERROR")
-            return {"FINISHED"}
-        if mytool.meshpicker.type != "ARMATURE":
-            BlenderUI.MessageBox(
-                mytool.meshpicker.name + " does not have an armature!", icon="ERROR"
+        except (MjbaError, OSError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        for warning in warnings:
+            self.report({"WARNING"}, warning)
+        return {"FINISHED"}
+
+
+class ExportMJBA(Operator, ExportHelper):
+    """Save the animation of the selected armature to a .mjba file"""
+
+    bl_idname = "export_anim.mjba"
+    bl_label = "Export MJBA Animation"
+    filename_ext = ".MJBA"
+    filter_glob: StringProperty(default="*.mjba", options={"HIDDEN"})
+
+    keep_lengths: BoolProperty(
+        name="Keep Bone Lengths",
+        description="Use the same setting as when the animation was imported",
+        default=True,
+    )
+
+    root_motion: BoolProperty(
+        name="Root Motion",
+        description="Save the movement of the armature object as the path of the "
+        "animation. If disabled, the path of the original MJBA is used",
+        default=True,
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return active_armature(context) is not None
+
+    def invoke(self, context, event):
+        obj = active_armature(context)
+        self.keep_lengths = bool(obj.get("glacier_keep_lengths", True))
+        self.root_motion = bool(obj.get("glacier_root_motion", False))
+        return super().invoke(context, event)
+
+    def execute(self, context):
+        from . import bl_animation
+
+        obj = active_armature(context)
+        settings = context.scene.glacier_mjba
+        original = bpy.path.abspath(settings.original_path) or obj.get("glacier_mjba", "")
+        rig = bpy.path.abspath(settings.mrtr_path)
+        if not rig and original == obj.get("glacier_mjba"):
+            rig = obj.get("glacier_mrtr", "")
+        if not original:
+            self.report(
+                {"ERROR"},
+                "Select the original MJBA in the Glacier tab of the 3D viewport's sidebar",
             )
-            return {"FINISHED"}
-        global animation
-        glacier_engine.import_animation(
-            mytool.meshpicker,
-            bpy.path.abspath(mytool.mjbaimport_path),
-            bpy.path.abspath(mytool.mrtrimport_path),
+            return {"CANCELLED"}
+        try:
+            frames = bl_animation.export_animation(
+                context,
+                obj,
+                self.filepath,
+                original,
+                rig,
+                self.keep_lengths,
+                self.root_motion,
+            )
+        except (MjbaError, OSError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        self.report(
+            {"INFO"}, "Saved %d frames to %s" % (frames, os.path.basename(self.filepath))
         )
-        return {"FINISHED"}
-
-
-class Glacier_ExportMJBA(Operator):
-    bl_label = "Export MJBA JSON"
-    bl_idname = "glacier.exportmjba"
-
-    def execute(self, context):
-        scene = context.scene
-        mytool = scene.my_tool
-        if mytool.meshpicker == None:
-            BlenderUI.MessageBox("No object selected!", icon="ERROR")
-            return {"FINISHED"}
-        if mytool.meshpicker.type != "ARMATURE":
-            BlenderUI.MessageBox(
-                mytool.meshpicker.name + " does not have an armature!", icon="ERROR"
-            )
-            return {"FINISHED"}
-        if mytool.meshpicker.animation_data == None:
-            BlenderUI.MessageBox(
-                mytool.meshpicker.name + " does not have any animation data!",
-                icon="ERROR",
-            )
-            return {"FINISHED"}
-        if mytool.meshpicker.animation_data.action == None:
-            BlenderUI.MessageBox(
-                mytool.meshpicker.name + " does not have any animation data action!",
-                icon="ERROR",
-            )
-            return {"FINISHED"}
-        if mytool.meshpicker.animation_data.action.fcurves == None:
-            BlenderUI.MessageBox(
-                mytool.meshpicker.name
-                + " does not have any animation data action fcurves!",
-                icon="ERROR",
-            )
-            return {"FINISHED"}
-        global animation
-        glacier_engine.export_animation(mytool.meshpicker)
-
-        return {"FINISHED"}
-
-
-class Glacier_ExportMRTR(Operator):
-    bl_label = "Export MRTR JSON"
-    bl_idname = "glacier.exportmrtr"
-
-    def execute(self, context):
-        scene = context.scene
-        mytool = scene.my_tool
-        global animation
-        glacier_engine.export_animation(mytool.meshpicker)
-
         return {"FINISHED"}
 
 
@@ -189,96 +156,72 @@ class Glacier_ExportMRTR(Operator):
 # ------------------------------------------------------------------------
 
 
-class GLACIER_PT_AnimImportPanel(Panel):
-    bl_label = "Glacier Engine Import"
-    bl_space_type = "PROPERTIES"
-    bl_region_type = "WINDOW"
-    bl_context = "scene"
-    bl_options = {"DEFAULT_CLOSED"}
+class GLACIER_PT_animationPanel(Panel):
+    bl_idname = "GLACIER_PT_animationPanel"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Glacier"
+    bl_label = "Animation"
 
     def draw(self, context):
         layout = self.layout
-        scene = context.scene
-        mytool = scene.my_tool
+        settings = context.scene.glacier_mjba
+        obj = active_armature(context)
 
-        layout.prop(mytool, "meshpicker")
-        layout.prop(mytool, "mjbaimport_path")
-        layout.prop(mytool, "mrtrimport_path")
-        layout.operator("glacier.importmjba")
+        if obj is None:
+            layout.label(text="Select an armature", icon="INFO")
+        else:
+            layout.label(text=obj.name, icon="ARMATURE_DATA")
+        def path_field(prop, label, remembered):
+            # The fields are optional, show what is used when they are empty
+            layout.label(text=label)
+            layout.prop(settings, prop, text="")
+            if not getattr(settings, prop) and obj is not None and obj.get(remembered):
+                layout.label(text=os.path.basename(obj[remembered]), icon="LINKED")
+
+        path_field("mrtr_path", "Rig (MRTR):", "glacier_mrtr")
+        layout.operator(ImportMJBA.bl_idname, text="Import MJBA")
         layout.separator()
-        layout.label(
-            text="Note: You will first need to import a GLB model from the game."
-        )
-        layout.label(text="Or you can use the supplied template model")
-        layout.label(
-            text="if you are making an animation for the default character rig."
-        )
-
-
-class GLACIER_PT_AnimExportPanel(Panel):
-    bl_label = "Glacier Engine Export"
-    bl_space_type = "PROPERTIES"
-    bl_region_type = "WINDOW"
-    bl_context = "scene"
-    bl_options = {"DEFAULT_CLOSED"}
-
-    def draw(self, context):
-        layout = self.layout
-        scene = context.scene
-        mytool = scene.my_tool
-
-        layout.label(text="Metadata Setup:")
-        layout.prop(mytool, "mjba_hash")
-        layout.prop(mytool, "mrtr_dependencyhash")
-        layout.prop(mytool, "atmd_dependencyhash")
-        layout.label(
-            text="Note: You only need a custom ATMD file if you have want custom audio events"
-        )
-        layout.separator()
-        layout.prop(mytool, "meshpicker")
-        layout.prop(mytool, "mjbaexport_path")
-        layout.label(text="Location to save the MJBA JSON file")
-        layout.operator("glacier.exportmjba")
-        layout.prop(mytool, "mjba_worldtransform")
-        layout.separator()
-        layout.prop(mytool, "mrtrexport_path")
-        layout.label(text="Location to save the MRTR JSON file")
-        layout.label(
-            text="Note: You only need a custom MRTR file if you have added/removed any of the bones"
-        )
-        layout.operator("glacier.exportmrtr")
+        path_field("original_path", "Original MJBA:", "glacier_mjba")
+        layout.operator(ExportMJBA.bl_idname, text="Export MJBA")
 
 
 # ------------------------------------------------------------------------
 #    Registration
 # ------------------------------------------------------------------------
 
-classes = (
-    MyProperties,
-    Glacier_ImportMJBA,
-    Glacier_ExportMJBA,
-    Glacier_ExportMRTR,
-    GLACIER_PT_AnimImportPanel,
-    GLACIER_PT_AnimExportPanel,
-)
+classes = [
+    MjbaSettings,
+    ImportMJBA,
+    ExportMJBA,
+    GLACIER_PT_animationPanel,
+]
+
+
+def menu_func_import_mjba(self, context):
+    self.layout.operator(ImportMJBA.bl_idname, text="Glacier Animation (.mjba)")
+
+
+def menu_func_export_mjba(self, context):
+    self.layout.operator(ExportMJBA.bl_idname, text="Glacier Animation (.mjba)")
 
 
 def register():
-    from bpy.utils import register_class
-
     for cls in classes:
-        register_class(cls)
+        bpy.utils.register_class(cls)
 
-    bpy.types.Scene.my_tool = PointerProperty(type=MyProperties)
+    bpy.types.TOPBAR_MT_file_import.append(menu_func_import_mjba)
+    bpy.types.TOPBAR_MT_file_export.append(menu_func_export_mjba)
+    bpy.types.Scene.glacier_mjba = PointerProperty(type=MjbaSettings)
 
 
 def unregister():
-    from bpy.utils import unregister_class
+    del bpy.types.Scene.glacier_mjba
+    bpy.types.TOPBAR_MT_file_export.remove(menu_func_export_mjba)
+    bpy.types.TOPBAR_MT_file_import.remove(menu_func_import_mjba)
 
     for cls in reversed(classes):
-        unregister_class(cls)
-
-    del bpy.types.Scene.my_tool
+        bpy.utils.unregister_class(cls)
 
 
 if __name__ == "__main__":

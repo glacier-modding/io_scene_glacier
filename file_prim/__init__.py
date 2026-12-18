@@ -33,6 +33,51 @@ from bpy.types import (
 materials = mat_materials.Materials()
 
 
+def find_borg(prim_path):
+    """
+    Look for the BORG of a PRIM in its folder, and in the BORG folder next to it (this is
+    how RPKG Tool extracts files). The meta file lists the hash of the BORG that the PRIM
+    uses. Without a meta file, a lone BORG is used. Returns "" when none is found.
+    """
+    import glob
+    import struct
+
+    folder = os.path.dirname(os.path.abspath(prim_path))
+    candidates = {}  # the same file can match both patterns on Windows
+    for path in (folder, os.path.join(os.path.dirname(folder), "BORG")):
+        for extension in ("borg", "BORG"):
+            pattern = os.path.join(glob.escape(path), "*." + extension)
+            candidates.update((os.path.normcase(p), p) for p in glob.glob(pattern))
+    candidates = sorted(candidates.values())
+
+    meta = b""
+    for extension in (".meta", ".meta.json", ".meta.JSON"):
+        if os.path.isfile(prim_path + extension):
+            with open(prim_path + extension, "rb") as f:
+                meta += f.read().upper() if "json" in extension.lower() else f.read()
+    if not meta:
+        return candidates[0] if len(candidates) == 1 else ""
+    for path in candidates:
+        name = os.path.basename(path).split(".")[0].upper()
+        try:
+            packed = struct.pack("<Q", int(name, 16))
+        except (ValueError, struct.error):
+            continue
+        if len(name) == 16 and (name.encode() in meta or packed in meta):
+            return path
+    return ""
+
+
+def resolve_borg(prim_path, rig_path):
+    """The BORG to use: rig_path (relative to the PRIM's folder), or the one found"""
+    if not rig_path.strip():
+        return find_borg(prim_path)
+    rig_path = bpy.path.abspath(rig_path.strip().strip('"'))
+    if not os.path.isabs(rig_path):
+        rig_path = os.path.join(os.path.dirname(os.path.abspath(prim_path)), rig_path)
+    return rig_path if os.path.isfile(rig_path) else ""
+
+
 class ImportPRIM(bpy.types.Operator, ImportHelper):
     """Load a PRIM file"""
 
@@ -51,12 +96,16 @@ class ImportPRIM(bpy.types.Operator, ImportHelper):
     )
 
     use_rig: BoolProperty(
-        name="Use BoneRig", description="Use a BORG file on the chosen prim file"
+        name="Use BoneRig",
+        description="Use a BORG file on the chosen prim file",
+        default=True,
     )
 
     rig_filepath: StringProperty(
         name="BoneRig Path",
-        description="Path to the BoneRig (BORG) file",
+        description="Path to the BoneRig (BORG) file, or its name in the folder of the "
+        "prim. Leave empty to use the BORG that the prim's .meta file names, from the "
+        "prim's folder or a BORG folder next to it",
     )
 
     use_aloc: BoolProperty(
@@ -80,7 +129,7 @@ class ImportPRIM(bpy.types.Operator, ImportHelper):
                 layout.label(
                     text="The selected prim does not support a rig", icon="ERROR"
                 )
-            elif len(self.files) - 1:
+            elif len(self.files) > 1:
                 layout.label(text="Rigs are not supported when batch importing")
             else:
                 row = layout.row(align=True)
@@ -90,16 +139,13 @@ class ImportPRIM(bpy.types.Operator, ImportHelper):
                 row.prop(self, "rig_filepath")
 
                 if self.use_rig:
-                    f = None
-                    try:
-                        f = open(
-                            os.fsencode(self.rig_filepath.replace(os.sep, "/")), "rb"
-                        )
-                    except IOError:
+                    rig = resolve_borg(self.filepath, self.rig_filepath)
+                    if rig:
+                        layout.label(text="Using " + os.path.basename(rig), icon="CHECKMARK")
+                    elif self.rig_filepath.strip():
                         layout.label(text="Given filepath not valid", icon="ERROR")
-                    finally:
-                        if f:
-                            f.close()
+                    else:
+                        layout.label(text="No BORG found next to the prim", icon="ERROR")
 
         layout.row(align=True)
 
@@ -115,18 +161,27 @@ class ImportPRIM(bpy.types.Operator, ImportHelper):
                 bpy.path.display_name_from_filepath(prim_path)
             )
 
-            self.rig_filepath = self.rig_filepath.replace(os.sep, "/")
+            use_rig, rig_path = False, ""
+            if self.use_rig and len(prim_paths) == 1 and bl_utils_prim.is_weighted(prim_path):
+                rig_path = resolve_borg(prim_path, self.rig_filepath).replace(os.sep, "/")
+                if rig_path:
+                    use_rig = True
+                else:
+                    self.report(
+                        {"WARNING"},
+                        "No BoneRig (BORG) found, the mesh is imported without a rig",
+                    )
 
             arma_obj = None
-            if self.use_rig:
+            if use_rig:
                 from ..file_borg import bl_import_borg
 
-                armature = bl_import_borg.load_borg(self, context, self.rig_filepath)
+                armature = bl_import_borg.load_borg(self, context, rig_path)
                 arma_obj = bpy.data.objects.new(armature.name, armature)
                 collection.objects.link(arma_obj)
 
             objects = bl_import_prim.load_prim(
-                self, context, collection, prim_path, self.use_rig, self.rig_filepath
+                self, context, collection, prim_path, use_rig, rig_path
             )
 
             if not objects:
@@ -136,7 +191,7 @@ class ImportPRIM(bpy.types.Operator, ImportHelper):
                 return {"CANCELLED"}
 
             for obj in objects:
-                if self.use_rig and arma_obj:
+                if arma_obj:
                     obj.modifiers.new(name="Glacier Bonerig", type="ARMATURE")
                     obj.modifiers["Glacier Bonerig"].object = arma_obj
 
