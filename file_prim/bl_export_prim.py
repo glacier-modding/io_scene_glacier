@@ -15,6 +15,12 @@ from .. import io_binary
 from .. import BlenderUI
 from ..file_aloc import format as aloc_format
 from ..file_mat import materials as mat_materials
+from .bl_import_prim import IMPORTED_VERTEX_INDEX, IMPORTED_POSITION, IMPORTED_FRAME
+
+HEADER_FLAGS_WRITTEN_FROM_PROPERTIES = 0x1 | 0x2 | 0x4 | 0x8 | 0x200
+HEADER_FLAG_HAS_FRAMES = 0x2
+HEADER_FLAG_HIGH_RESOLUTION = 0x200
+FRAME_TURN_EPSILON = 1e-6
 
 
 def save_prim(
@@ -115,8 +121,31 @@ def save_prim(
                 if len(prim_obj.sub_mesh.vertexBuffer.vertices) > 100000:
                     prim_obj.prim_object.properties.setHighResolution()
 
-                if force_highres_flag:
+                if force_highres_flag or ob.data.prim_properties.high_resolution:
                     prim_obj.prim_object.properties.setHighResolution()
+
+                prim_obj.prim_object.wire_color = (
+                    ob.data.prim_properties.imported_wire_color & 0xFFFFFFFF
+                )
+                prim_obj.prim_object.color1 = list(
+                    ob.data.prim_properties.imported_mesh_color1
+                )
+                if any(ob.data.prim_properties.imported_bounds):
+                    prim_obj.preferred_bounds = list(
+                        ob.data.prim_properties.imported_bounds
+                    )
+                save_prim_hitboxes(
+                    prim_obj.sub_mesh, prim_obj.calc_bounds(prim_obj.sub_mesh)
+                )
+                if any(ob.data.prim_properties.imported_tex_scale_bias):
+                    prim_obj.preferred_tex_scale_bias = list(
+                        ob.data.prim_properties.imported_tex_scale_bias
+                    )
+
+                prim_obj.cloth_id = format.PrimMeshClothId(
+                    ob.data.prim_properties.imported_cloth_id
+                )
+                save_prim_cloth(prim_obj.sub_mesh, ob.data.prim_properties)
 
                 if ob.data.prim_properties.use_mesh_color:
                     prim_obj.sub_mesh.prim_object.properties.setColor1()
@@ -126,22 +155,16 @@ def save_prim(
                 )
                 prim_obj.prim_object.zbias = ob.data.prim_properties.z_bias
                 prim_obj.prim_object.zoffset = ob.data.prim_properties.z_offset
-                if ob.data.prim_properties.use_mesh_color:
-                    prim_obj.sub_mesh.prim_object.color1[0] = round(
-                        ob.data.prim_properties.mesh_color[0] * 255
-                    )
-                    prim_obj.sub_mesh.prim_object.color1[1] = round(
-                        ob.data.prim_properties.mesh_color[1] * 255
-                    )
-                    prim_obj.sub_mesh.prim_object.color1[2] = round(
-                        ob.data.prim_properties.mesh_color[2] * 255
-                    )
-                    prim_obj.sub_mesh.prim_object.color1[3] = round(
-                        ob.data.prim_properties.mesh_color[3] * 255
-                    )
+                prim_obj.sub_mesh.prim_object.color1 = [
+                    round(c * 255) for c in ob.data.prim_properties.mesh_color
+                ]
 
                 prim.header.object_table.append(prim_obj)
                 ob.data = mesh_backup
+
+        prim.header.property_flags = format.PrimObjectHeaderPropertyFlags(
+            header_property_flags(collection, prim.header.object_table)
+        )
 
         if export_scene:
             geom_ioi_path = (
@@ -331,6 +354,8 @@ def save_prim_sub_mesh(
         )
         return None
 
+    imported_frames = get_imported_frames(mesh)
+
     locs = get_positions(mesh, blender_obj.matrix_world.copy())
 
     dot_fields = [("vertex_index", np.uint32)]
@@ -376,12 +401,27 @@ def save_prim_sub_mesh(
     dots["tw"] = tangents[:, 3]
     del tangents
 
+    # Glacier's V axis runs opposite to Blender's, so its bitangent does too.
     bitangents = get_bitangents(mesh)
-    dots["bx"] = bitangents[:, 0]
-    dots["by"] = bitangents[:, 1]
-    dots["bz"] = bitangents[:, 2]
+    dots["bx"] = -bitangents[:, 0]
+    dots["by"] = -bitangents[:, 1]
+    dots["bz"] = -bitangents[:, 2]
     dots["bw"] = bitangents[:, 3]
     del bitangents
+
+    if imported_frames is not None:
+        has_frame, frame_normals, frame_tangents, frame_bitangents = imported_frames
+        loop_vertices = dots["vertex_index"]
+        framed_loops = has_frame[loop_vertices]
+        framed_vertices = loop_vertices[framed_loops]
+        for prefix, values in (
+            ("n", frame_normals),
+            ("t", frame_tangents),
+            ("b", frame_bitangents),
+        ):
+            for axis, name in enumerate("xyz"):
+                dots[prefix + name][framed_loops] = values[framed_vertices, axis]
+        del imported_frames
 
     for uv_i in range(len(mesh.uv_layers)):
         uvs = get_uvs(mesh, uv_i)
@@ -389,8 +429,9 @@ def save_prim_sub_mesh(
         dots["uv%dy" % uv_i] = uvs[:, 1]
         del uvs
 
-    if len(mesh.vertex_colors) > 0:
-        colors = get_colors(mesh, 0)
+    color_layer = get_corner_color_layer(mesh)
+    if color_layer is not None:
+        colors = get_colors(mesh, color_layer)
         dots["colorR"] = colors[:, 0]
         dots["colorG"] = colors[:, 1]
         dots["colorB"] = colors[:, 2]
@@ -416,6 +457,7 @@ def save_prim_sub_mesh(
     prim_mesh.vertexBuffer.vertices = [0] * len(prim_dots)
 
     blender_idxs = prim_dots["vertex_index"]
+    prim_mesh.source_vertex_indices = blender_idxs
 
     positions = np.empty((len(prim_dots), 4), dtype=np.float32)
     positions[:, 0] = locs[blender_idxs, 0]
@@ -458,13 +500,12 @@ def save_prim_sub_mesh(
         vertex.normal = normals[i]
         vertex.tangent = tangents[i]
         vertex.bitangent = bitangents[i]
-        for tex_coord_i in range(len(mesh.uv_layers)):
-            vertex.uv[tex_coord_i] = uvs[tex_coord_i, i]
-        vertex.color = (colors[i] * 255).astype("uint8").tolist()
+        if len(mesh.uv_layers):
+            vertex.uv = [uvs[tex_coord_i, i] for tex_coord_i in range(len(mesh.uv_layers))]
+        vertex.color = np.round(colors[i] * 255).astype("uint8").tolist()
         prim_mesh.vertexBuffer.vertices[i] = vertex
 
     prim_mesh.collision.tri_per_chunk = max_tris_per_chunk
-    save_prim_hitboxes(mesh, prim_mesh)
 
     if export_scene:
         if export_materials_textures:
@@ -856,6 +897,75 @@ def save_prim_sub_mesh(
     return prim_mesh, material_id
 
 
+def header_property_flags(collection, prim_meshes):
+    properties = collection.prim_collection_properties
+    flags = properties.imported_header_flags & ~HEADER_FLAGS_WRITTEN_FROM_PROPERTIES
+    if properties.has_frames:
+        flags |= HEADER_FLAG_HAS_FRAMES
+    if any(m.prim_object.properties.isHighResolution() for m in prim_meshes):
+        flags |= HEADER_FLAG_HIGH_RESOLUTION
+    return flags
+
+
+def read_vertex_attribute(mesh, name, field, width, dtype):
+    values = np.empty(len(mesh.vertices) * width, dtype=dtype)
+    mesh.attributes[name].data.foreach_get(field, values)
+    return values.reshape(len(mesh.vertices), width) if width > 1 else values
+
+
+def get_imported_frames(mesh):
+    """Imported (has_frame, normals, tangents, bitangents) per vertex, rotated where the surface turned"""
+    names = (IMPORTED_VERTEX_INDEX, IMPORTED_POSITION) + IMPORTED_FRAME
+    if any(name not in mesh.attributes or mesh.attributes[name].domain != "POINT" for name in names):
+        return None
+
+    keys = read_vertex_attribute(mesh, IMPORTED_VERTEX_INDEX, "value", 1, np.int32)
+    has_frame = np.zeros(len(keys), dtype=bool)
+    has_frame[np.unique(keys, return_index=True)[1]] = True
+    has_frame &= keys > 0
+
+    positions = read_vertex_attribute(mesh, "position", "vector", 3, np.float32).astype(np.float64)
+    imported_positions = read_vertex_attribute(mesh, IMPORTED_POSITION, "vector", 3, np.float32).astype(np.float64)
+    imported_positions[keys <= 0] = positions[keys <= 0]
+    frames = [read_vertex_attribute(mesh, name, "vector", 3, np.float32).astype(np.float64) for name in IMPORTED_FRAME]
+
+    mesh.calc_loop_triangles()
+    triangles = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int64)
+    mesh.loop_triangles.foreach_get("vertices", triangles)
+    triangles = triangles.reshape(-1, 3)
+
+    before = area_weighted_normals(imported_positions, triangles)
+    after = area_weighted_normals(positions, triangles)
+    turned = np.nonzero(has_frame & ((before * after).sum(1) < 1 - FRAME_TURN_EPSILON))[0]
+    if len(turned):
+        rotations = rotations_between(before[turned], after[turned])
+        for frame in frames:
+            frame[turned] = np.clip(np.einsum("nij,nj->ni", rotations, frame[turned]), -1, 1)
+
+    return (has_frame, *frames)
+
+
+def area_weighted_normals(positions, triangles):
+    corners = positions[triangles]
+    face_normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    normals = np.zeros_like(positions)
+    for corner in range(3):
+        np.add.at(normals, triangles[:, corner], face_normals)
+    length = np.linalg.norm(normals, axis=1, keepdims=True)
+    return normals / np.where(length > 0, length, 1)
+
+
+def rotations_between(a, b):
+    """Per-row rotation matrices taking unit vectors a onto b (Rodrigues)."""
+    v = np.cross(a, b)
+    c = (a * b).sum(1)
+    k = np.zeros((len(a), 3, 3))
+    k[:, 0, 1], k[:, 0, 2], k[:, 1, 2] = -v[:, 2], v[:, 1], -v[:, 0]
+    k[:, 1, 0], k[:, 2, 0], k[:, 2, 1] = v[:, 2], -v[:, 1], v[:, 0]
+    scale = (1 / (1 + np.clip(c, -0.999999, None)))[:, None, None]
+    return np.eye(3)[None] + k + k @ k * scale
+
+
 def get_positions(mesh, matrix):
     # read the vertex locations
     locs = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
@@ -922,10 +1032,13 @@ def get_uvs(mesh, uv_i):
     return uvs
 
 
-def get_colors(mesh, color_i):
+def get_corner_color_layer(mesh):
+    return next((a for a in mesh.color_attributes if a.domain == "CORNER"), None)
+
+
+def get_colors(mesh, layer):
     colors = np.empty(len(mesh.loops) * 4, dtype=np.float32)
-    layer = mesh.vertex_colors[color_i]
-    mesh.color_attributes[layer.name].data.foreach_get("color", colors)
+    layer.data.foreach_get("color", colors)
     colors = colors.reshape(len(mesh.loops), 4)
     return colors
 
@@ -951,40 +1064,35 @@ def triangulate_object(obj):
     bm.free()
 
 
-def save_prim_hitboxes(mesh, prim_mesh):
-    bb_min = np.array([sys.float_info.max] * 3)
-    bb_max = np.array([-sys.float_info.max] * 3)
-    for f in range(len(mesh.loop_triangles)):
-        for v in range(3):
-            #print(f"Triangle loop {f}: Vertex {v}: Index {mesh.loop_triangles[f].vertices[v]}")
-            bb_min = np.min([bb_min, mesh.vertices[mesh.loop_triangles[f].vertices[v]].co], axis=0)
-            bb_max = np.max([bb_max, mesh.vertices[mesh.loop_triangles[f].vertices[v]].co], axis=0)
-    bb_diff = bb_max - bb_min
-    num_chunks = int(len(mesh.loop_triangles) / prim_mesh.collision.tri_per_chunk)
-    if len(mesh.loop_triangles) % prim_mesh.collision.tri_per_chunk:
-        num_chunks += 1
-    for n in range(num_chunks):
-        #print(f"chunk: {n}")
-        #print(f"faces: {n*prim_mesh.collision.tri_per_chunk} to {(n+1)*prim_mesh.collision.tri_per_chunk}")
-        coli_bb_min = np.array([sys.float_info.max] * 3)
-        coli_bb_max = np.array([-sys.float_info.max] * 3)
-        for f in range(n*prim_mesh.collision.tri_per_chunk,(n+1)*prim_mesh.collision.tri_per_chunk):
-            if f == len(mesh.loop_triangles):
-                break
-            for v in range(3):
-                coli_bb_min = np.min([coli_bb_min, mesh.vertices[mesh.loop_triangles[f].vertices[v]].co], axis=0)
-                coli_bb_max = np.max([coli_bb_max, mesh.vertices[mesh.loop_triangles[f].vertices[v]].co], axis=0)
+def save_prim_cloth(sub_mesh, properties):
+    if not properties.imported_cloth_data:
+        return
+    if len(sub_mesh.vertexBuffer.vertices) != properties.imported_cloth_vertex_count:
+        print("Dropping cloth data: vertex count changed since import")
+        return
+    sub_mesh.cloth = format.ClothData()
+    sub_mesh.cloth.cloth_data = list(bytes.fromhex(properties.imported_cloth_data))
+
+
+def save_prim_hitboxes(prim_mesh, bounds):
+    """Builds the BoxColi entries: each chunk's triangle extents, quantized to bytes within bounds"""
+    positions = np.array(
+        [v.position[:3] for v in prim_mesh.vertexBuffer.vertices], dtype=np.float64
+    )
+    triangles = np.array(prim_mesh.indices, dtype=np.int64).reshape(-1, 3)
+    bb_min = np.array(bounds[0], dtype=np.float64)
+    bb_diff = np.array(bounds[1], dtype=np.float64) - bb_min
+    tri_per_chunk = prim_mesh.collision.tri_per_chunk
+    prim_mesh.collision.box_entries = []
+    for start in range(0, len(triangles), tri_per_chunk):
+        corners = positions[triangles[start : start + tri_per_chunk].ravel()]
+        coli_min = (corners.min(0) - bb_min) * 255
+        coli_max = (corners.max(0) - bb_min) * 255
         entry = format.BoxColiEntry()
-        coli_min = (coli_bb_min - bb_min) * 255
-        coli_max = (coli_bb_max - bb_min) * 255
-        coli_min = [(coli_min[i] / bb_diff[i]) if bb_diff[i] != 0 else 0 for i in range(3)]
-        coli_max = [(coli_max[i] / bb_diff[i]) if bb_diff[i] != 0 else 0 for i in range(3)]
         for i in range(3):
-            entry.min[i] = int(round(coli_min[i]))
-            entry.max[i] = int(round(coli_max[i]))
+            entry.min[i] = int(round(coli_min[i] / bb_diff[i])) if bb_diff[i] != 0 else 0
+            entry.max[i] = int(round(coli_max[i] / bb_diff[i])) if bb_diff[i] != 0 else 0
         prim_mesh.collision.box_entries.append(entry)
-        #print(f"coli entry min: {entry.min}")
-        #print(f"coli entry max: {entry.max}")
 
 
 def compare_x_axis(a, b):

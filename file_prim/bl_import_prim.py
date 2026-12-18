@@ -38,6 +38,9 @@ def load_prim(operator, context, collection, filepath, use_rig, rig_filepath):
     collection.prim_collection_properties.is_linked = (
         prim.header.property_flags.isLinkedObject()
     )
+    collection.prim_collection_properties.imported_header_flags = (
+        prim.header.property_flags.bitfield
+    )
 
     borg = None
     if use_rig:
@@ -111,7 +114,7 @@ def load_prim_mesh(prim, borg, prim_name: str, mesh_index: int):
 
     vert_locs = []
     loop_vidxs = []
-    loop_uvs = [[]]
+    loop_uvs = [[] for _ in range(prim.header.object_table[mesh_index].sub_mesh.num_uvchannels)]
     loop_cols = []
 
     num_joint_sets = 0
@@ -195,11 +198,14 @@ def load_prim_mesh(prim, borg, prim_name: str, mesh_index: int):
                     vgs[j3].add((vi,), w3, "REPLACE")
     bpy.data.objects.remove(ob)
 
-    layer = mesh.vertex_colors.new(name="Col")
-    mesh.color_attributes[layer.name].data.foreach_set("color", loop_cols)
+    # Float storage keeps the colour bytes exact; byte colours go through an sRGB conversion.
+    layer = mesh.color_attributes.new("Col", "FLOAT_COLOR", "CORNER")
+    layer.data.foreach_set("color", loop_cols)
 
     mesh.validate()
     mesh.update()
+
+    store_imported_vertex_data(mesh, sub_mesh.vertexBuffer.vertices)
 
     # write the additional properties to the blender structure
     prim_mesh_obj = prim.header.object_table[mesh_index].prim_object
@@ -221,6 +227,20 @@ def load_prim_mesh(prim, borg, prim_name: str, mesh_index: int):
         prim_mesh_obj.properties.isZaxisLocked(),
     ]
     mesh.prim_properties.no_physics = prim_mesh_obj.properties.hasNoPhysicsProp()
+    mesh.prim_properties.high_resolution = prim_mesh_obj.properties.isHighResolution()
+    mesh.prim_properties.imported_wire_color = int.from_bytes(
+        prim_mesh_obj.wire_color.to_bytes(4, "little"), "little", signed=True
+    )
+    mesh.prim_properties.imported_mesh_color1 = prim_mesh_obj.color1
+    mesh.prim_properties.imported_bounds = list(prim_mesh_obj.min) + list(prim_mesh_obj.max)
+    mesh.prim_properties.imported_tex_scale_bias = prim.header.object_table[
+        mesh_index
+    ].tex_scale_bias
+    mesh.prim_properties.imported_mesh_index = mesh_index
+    mesh.prim_properties.imported_cloth_id = prim.header.object_table[mesh_index].cloth_id.bitfield
+    if sub_mesh.cloth != -1:
+        mesh.prim_properties.imported_cloth_data = bytes(sub_mesh.cloth.cloth_data).hex()
+        mesh.prim_properties.imported_cloth_vertex_count = len(sub_mesh.vertexBuffer.vertices)
 
     mesh.prim_properties.variant_id = prim_sub_mesh_obj.variant_id
     mesh.prim_properties.z_bias = prim_mesh_obj.zbias
@@ -234,3 +254,26 @@ def load_prim_mesh(prim, borg, prim_name: str, mesh_index: int):
     ]
 
     return mesh
+
+
+IMPORTED_VERTEX_INDEX = "prim_vertex_index"
+IMPORTED_POSITION = "prim_imported_position"
+IMPORTED_FRAME = ("prim_normal", "prim_tangent", "prim_bitangent")
+
+
+def store_imported_vertex_data(mesh, vertices):
+    """Keeps each vertex's PRIM index, position and tangent frame so the exporter can reproduce them"""
+    # Stored 1-based so that vertices Blender creates later, which get 0, are recognisable.
+    mesh.attributes.new(IMPORTED_VERTEX_INDEX, "INT", "POINT").data.foreach_set(
+        "value", np.arange(1, len(vertices) + 1, dtype=np.int32)
+    )
+    columns = {
+        IMPORTED_POSITION: [v.position[:3] for v in vertices],
+        IMPORTED_FRAME[0]: [v.normal[:3] for v in vertices],
+        IMPORTED_FRAME[1]: [v.tangent[:3] for v in vertices],
+        IMPORTED_FRAME[2]: [v.bitangent[:3] for v in vertices],
+    }
+    for name, values in columns.items():
+        mesh.attributes.new(name, "FLOAT_VECTOR", "POINT").data.foreach_set(
+            "vector", np.asarray(values, dtype=np.float32).ravel()
+        )

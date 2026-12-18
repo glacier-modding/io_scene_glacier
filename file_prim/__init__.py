@@ -292,6 +292,12 @@ class PrimCollectionProperties(PropertyGroup):
         description="The prim is weighted",
     )
 
+    imported_header_flags: IntProperty(
+        name="Imported Header Flags",
+        description="Header property flags of the imported PRIM, written back on export",
+        default=0,
+    )
+
     physics_data_type_items = [
         (str(layer.value), layer.name, "") for layer in aloc_format.PhysicsDataType
     ]
@@ -527,6 +533,66 @@ class PrimProperties(PropertyGroup):
         name="No physics",
     )
 
+    high_resolution: BoolProperty(
+        name="High Resolution",
+        description="Store vertex positions as 32-bit floats instead of quantized 16-bit values",
+    )
+
+    imported_wire_color: IntProperty(
+        name="Imported Wire Color",
+        description="Wire color of the imported mesh header, as a signed 32-bit value",
+        default=-1,
+    )
+
+    imported_mesh_color1: IntVectorProperty(
+        name="Imported Mesh Header Color",
+        description="color1 of the imported mesh header (the sub-mesh color is Mesh Color)",
+        size=4,
+        min=0,
+        max=255,
+        default=(255, 255, 255, 255),
+    )
+
+    imported_bounds: FloatVectorProperty(
+        name="Imported Bounds",
+        description="Bounding box (min, max) of the imported mesh, reused while every vertex stays inside it",
+        size=6,
+        default=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    )
+
+    imported_mesh_index: IntProperty(
+        name="Imported Mesh Index",
+        description="Position of this mesh in the imported PRIM's object table (-1 if not imported), used to match per-mesh data such as VTXD vertex paint",
+        default=-1,
+    )
+
+    imported_tex_scale_bias: FloatVectorProperty(
+        name="Imported UV Scale and Bias",
+        description="UV quantization of the imported mesh, reused while the UVs still fit it",
+        size=4,
+        default=(0.0, 0.0, 0.0, 0.0),
+    )
+
+    imported_cloth_id: IntProperty(
+        name="Imported Cloth ID",
+        description="Cloth flags of the imported mesh header",
+        default=0,
+        min=0,
+    )
+
+    imported_cloth_data: StringProperty(
+        name="Imported Cloth Data",
+        description="Hex of the imported cloth block, written back while the vertex count is unchanged",
+        default="",
+        options={"HIDDEN"},
+    )
+
+    imported_cloth_vertex_count: IntProperty(
+        name="Imported Cloth Vertex Count",
+        description="Vertex count the imported cloth block belongs to",
+        default=0,
+    )
+
     # properties found in PrimSubMesh
 
     variant_id: IntProperty(
@@ -597,6 +663,9 @@ class GLACIER_PT_PrimPropertiesPanel(bpy.types.Panel):
 
         row = layout.row(align=True)
         row.prop(mesh.prim_properties, "no_physics")
+
+        row = layout.row(align=True)
+        row.prop(mesh.prim_properties, "high_resolution")
 
         row = layout.row(align=True)
         row.prop(mesh.prim_properties, "prim_type")

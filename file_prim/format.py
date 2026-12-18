@@ -76,10 +76,10 @@ class PrimObjectHeaderPropertyFlags:
         return self.bitfield & 0b1000 == 8
 
     def useBounds(self):
-        return self.bitfield & 0b100000000 == 128
+        return self.bitfield & 0b100000000 == 256
 
     def hasHighResolution(self):
-        return self.bitfield & 0b1000000000 == 256
+        return self.bitfield & 0b1000000000 == 512
 
     def write(self, br):
         br.writeUInt(self.bitfield)
@@ -248,6 +248,8 @@ class PrimMesh:
         self.tex_scale_bias = [1.0, 1.0, 0.0, 0.0]  # TODO: This can also go
         self.cloth_id = PrimMeshClothId(0)
         self.sub_mesh = PrimSubMesh()
+        self.preferred_tex_scale_bias = None
+        self.preferred_bounds = None
 
     def read(self, br, flags):
         self.prim_object.read(br)
@@ -294,7 +296,7 @@ class PrimMesh:
         return header_offset
 
     def update(self):
-        bb = self.sub_mesh.calc_bb()
+        bb = self.calc_bounds(self.sub_mesh)
         bb_min = bb[0]
         bb_max = bb[1]
 
@@ -302,6 +304,30 @@ class PrimMesh:
         self.prim_object.min = bb_min
         self.prim_object.max = bb_max
 
+        if self.prim_object.properties.isHighResolution():
+            self.pos_scale = [1.0] * 4
+            self.pos_bias = [0.0] * 4
+        else:
+            self.update_pos_scale_bias(bb_min, bb_max)
+
+        self.update_tex_scale_bias()
+
+    def calc_bounds(self, sub_mesh):
+        """The preferred bounds while every vertex still lies inside them, otherwise the vertex extents"""
+        bb = sub_mesh.calc_bb()
+        if self.preferred_bounds is None:
+            return bb
+        preferred_min, preferred_max = self.preferred_bounds[:3], self.preferred_bounds[3:]
+        for axis in range(3):
+            tolerance = 0.0
+            if not self.prim_object.properties.isHighResolution():
+                half_extent = (preferred_max[axis] - preferred_min[axis]) * 0.5
+                tolerance = (half_extent if half_extent > 0.0 else 0.5) / 0x7FFF
+            if bb[0][axis] < preferred_min[axis] - tolerance or bb[1][axis] > preferred_max[axis] + tolerance:
+                return bb
+        return [list(preferred_min), list(preferred_max)]
+
+    def update_pos_scale_bias(self, bb_min, bb_max):
         # set position scale
         self.pos_scale[0] = (bb_max[0] - bb_min[0]) * 0.5
         self.pos_scale[1] = (bb_max[1] - bb_min[1]) * 0.5
@@ -314,11 +340,18 @@ class PrimMesh:
         self.pos_bias[0] = (bb_max[0] + bb_min[0]) * 0.5
         self.pos_bias[1] = (bb_max[1] + bb_min[1]) * 0.5
         self.pos_bias[2] = (bb_max[2] + bb_min[2]) * 0.5
-        self.pos_bias[3] = 1
+        self.pos_bias[3] = 0.5
 
+    def update_tex_scale_bias(self):
         bb_uv = self.sub_mesh.calc_UVbb()
         bb_uv_min = bb_uv[0]
         bb_uv_max = bb_uv[1]
+
+        if self.preferred_tex_scale_bias is not None and uv_bb_fits(
+            bb_uv_min, bb_uv_max, self.preferred_tex_scale_bias
+        ):
+            self.tex_scale_bias = list(self.preferred_tex_scale_bias)
+            return
 
         # set UV scale
         self.tex_scale_bias[0] = (bb_uv_max[0] - bb_uv_min[0]) * 0.5
@@ -331,6 +364,17 @@ class PrimMesh:
         # set UV bias
         self.tex_scale_bias[2] = (bb_uv_max[0] + bb_uv_min[0]) * 0.5
         self.tex_scale_bias[3] = (bb_uv_max[1] + bb_uv_min[1]) * 0.5
+
+
+def uv_bb_fits(bb_uv_min, bb_uv_max, tex_scale_bias):
+    for axis in range(2):
+        scale, bias = tex_scale_bias[axis], tex_scale_bias[axis + 2]
+        tolerance = abs(scale) * 1e-5
+        if scale <= 0.0:
+            return False
+        if bb_uv_min[axis] < bias - scale - tolerance or bb_uv_max[axis] > bias + scale + tolerance:
+            return False
+    return True
 
 
 class PrimMeshWeighted(PrimMesh):
@@ -565,7 +609,8 @@ class PrimSubMesh:
         indices_offset = br.readUInt()
         collision_offset = br.readUInt()
         cloth_offset = br.readUInt()
-        num_uvchannels = br.readUInt()
+        self.num_vertices = num_vertices
+        self.num_uvchannels = num_uvchannels = br.readUInt()
 
         # detour for vertices
         br.seek(vertices_offset)
@@ -589,10 +634,10 @@ class PrimSubMesh:
         br.seek(collision_offset)
         self.collision.read(br)
 
-        # optional detour for cloth data,
-        # !locked because the format is not known enough!
-        if cloth_offset != 0 and self.cloth != -1:
+        # cloth data is passed through unchanged for round tripping
+        if cloth_offset != 0:
             br.seek(cloth_offset)
+            self.cloth = ClothData()
             self.cloth.read(br, mesh, self)
         else:
             self.cloth = -1
@@ -625,7 +670,7 @@ class PrimSubMesh:
         self.prim_object.wire_color = 0x0
 
         # TODO: optimze this away
-        bb = self.calc_bb()
+        bb = mesh.calc_bounds(self)
         self.prim_object.min = bb[0]
         self.prim_object.max = bb[1]
         self.prim_object.write(br)
@@ -671,14 +716,11 @@ class PrimSubMesh:
     def calc_UVbb(self):
         bb_max = [-sys.float_info.max] * 3
         bb_min = [sys.float_info.max] * 3
-        layer = 0
         for vert in self.vertexBuffer.vertices:
-            for axis in range(2):
-                if bb_max[axis] < vert.uv[layer][axis]:
-                    bb_max[axis] = vert.uv[layer][axis]
-
-                if bb_min[axis] > vert.uv[layer][axis]:
-                    bb_min[axis] = vert.uv[layer][axis]
+            for uv in vert.uv:
+                for axis in range(2):
+                    bb_max[axis] = max(bb_max[axis], uv[axis])
+                    bb_min[axis] = min(bb_min[axis], uv[axis])
         return [bb_min, bb_max]
 
 
