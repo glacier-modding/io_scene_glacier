@@ -630,14 +630,15 @@ class PrimProperties(PropertyGroup):
 
     imported_cloth_id: IntProperty(
         name="Cloth ID",
-        description="Cloth ID of the mesh. Cloth cages have 0x80 set. A mesh that follows cloth cages needs the ID of a game mesh that follows the same cages",
+        description="Cloth cages: 192 + the cage's number (1 to 63), like 193 for cage 1. Other meshes: set on export from Cloth Cages",
         default=0,
         min=0,
+        max=255,
     )
 
     imported_cloth_data: StringProperty(
         name="Imported Cloth Data",
-        description="Hex of the imported cloth block, written back while the vertex count is unchanged",
+        description="Hex of the imported cloth block",
         default="",
         options={"HIDDEN"},
     )
@@ -648,9 +649,30 @@ class PrimProperties(PropertyGroup):
         default=0,
     )
 
+    imported_cloth_particles: StringProperty(
+        name="Imported Cloth Particles",
+        description="Cloth cages: the imported vertex index of each particle, comma separated",
+        default="",
+        options={"HIDDEN"},
+    )
+
+    imported_cloth_topology: StringProperty(
+        name="Imported Cloth Topology",
+        description="Cloth cages: fingerprint of the imported quads",
+        default="",
+        options={"HIDDEN"},
+    )
+
+    imported_cloth_cages: StringProperty(
+        name="Imported Cloth Cages",
+        description="The cloth cages this mesh followed when imported",
+        default="",
+        options={"HIDDEN"},
+    )
+
     cloth_cages: StringProperty(
         name="Cloth Cages",
-        description="Imported Mesh Index of each cloth cage this mesh follows, comma separated, in particle order. Filled in on import. Empty: the mesh does not follow cloth",
+        description="Numbers of the cloth cages this mesh follows, comma separated. Empty: the mesh does not follow cloth",
         default="",
     )
 

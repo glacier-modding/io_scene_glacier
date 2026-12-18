@@ -16,7 +16,7 @@ from .. import BlenderUI
 from ..file_aloc import format as aloc_format
 from ..file_mat import materials as mat_materials
 from . import cloth
-from .bl_import_prim import IMPORTED_VERTEX_INDEX, IMPORTED_POSITION, IMPORTED_FRAME
+from .bl_import_prim import IMPORTED_VERTEX_INDEX, IMPORTED_POSITION, IMPORTED_FRAME, IMPORTED_VERTEX_CHECK, vertex_check
 
 HEADER_FLAGS_WRITTEN_FROM_PROPERTIES = 0x1 | 0x2 | 0x4 | 0x8 | 0x200
 HEADER_FLAG_HAS_FRAMES = 0x2
@@ -171,7 +171,7 @@ def save_prim(
                 prim_obj.cloth_id = format.PrimMeshClothId(
                     ob.data.prim_properties.imported_cloth_id
                 )
-                cloth_meshes.append((prim_obj, ClothSource(ob.data.prim_properties)))
+                cloth_meshes.append((prim_obj, ClothSource(ob.data.prim_properties, ob.name)))
 
                 if ob.data.prim_properties.use_mesh_color:
                     prim_obj.sub_mesh.prim_object.properties.setColor1()
@@ -500,6 +500,14 @@ def save_prim_sub_mesh(
         dots["colorG"] = colors[:, 1]
         dots["colorB"] = colors[:, 2]
         dots["colorA"] = colors[:, 3]
+
+    # The particles of a cloth cage are its vertices: give all corners of a vertex the values of its first
+    # corner, so no vertex is split in two (that would tear the cloth)
+    if cloth.is_cage(blender_obj.data.prim_properties.imported_cloth_id) and len(dots):
+        loop_vertices = dots["vertex_index"].astype(np.int64)
+        first_loop = np.empty(loop_vertices.max() + 1, dtype=np.int64)
+        first_loop[loop_vertices[::-1]] = np.arange(len(loop_vertices))[::-1]
+        dots = dots[first_loop[loop_vertices]]
 
     # Calculate triangles and sort them into primitives.
     mesh.calc_loop_triangles()
@@ -984,10 +992,19 @@ def get_imported_keys(mesh, blender_idxs, positions):
     names = (IMPORTED_VERTEX_INDEX, IMPORTED_POSITION)
     if any(name not in mesh.attributes or mesh.attributes[name].domain != "POINT" for name in names):
         return None
-    keys = read_vertex_attribute(mesh, IMPORTED_VERTEX_INDEX, "value", 1, np.int32)[blender_idxs]
+    keys = read_imported_indices(mesh)[blender_idxs]
     imported = read_vertex_attribute(mesh, IMPORTED_POSITION, "vector", 3, np.float32)[blender_idxs]
     moved = np.abs(imported - positions[:, :3]).max(axis=1) > 1e-5
     return keys, moved
+
+
+def read_imported_indices(mesh):
+    """The imported PRIM index of each vertex (1-based), 0 for vertices made in Blender"""
+    keys = read_vertex_attribute(mesh, IMPORTED_VERTEX_INDEX, "value", 1, np.int32)
+    if IMPORTED_VERTEX_CHECK in mesh.attributes and mesh.attributes[IMPORTED_VERTEX_CHECK].domain == "POINT":
+        check = read_vertex_attribute(mesh, IMPORTED_VERTEX_CHECK, "value", 1, np.int32)
+        keys = np.where(check == vertex_check(keys), keys, 0)
+    return keys
 
 
 def read_vertex_attribute(mesh, name, field, width, dtype):
@@ -1002,7 +1019,7 @@ def get_imported_frames(mesh):
     if any(name not in mesh.attributes or mesh.attributes[name].domain != "POINT" for name in names):
         return None
 
-    keys = read_vertex_attribute(mesh, IMPORTED_VERTEX_INDEX, "value", 1, np.int32)
+    keys = read_imported_indices(mesh)
     has_frame = np.zeros(len(keys), dtype=bool)
     has_frame[np.unique(keys, return_index=True)[1]] = True
     has_frame &= keys > 0
@@ -1188,12 +1205,20 @@ def triangulate_object(obj):
 class ClothSource:
     """The cloth properties of a mesh, read before the exporter restores the mesh"""
 
-    def __init__(self, properties):
+    def __init__(self, properties, name):
+        self.name = name
         self.mesh_index = properties.imported_mesh_index
         self.cloth_id = properties.imported_cloth_id
         self.data = bytes.fromhex(properties.imported_cloth_data)
         self.vertex_count = properties.imported_cloth_vertex_count
-        self.cages = [int(k) for k in properties.cloth_cages.replace(" ", "").split(",") if k]
+        self.particles = parse_numbers(properties.imported_cloth_particles)
+        self.topology = properties.imported_cloth_topology
+        self.cages = sorted(set(parse_numbers(properties.cloth_cages)))
+        self.imported_cages = parse_numbers(properties.imported_cloth_cages)
+
+
+def parse_numbers(text):
+    return [int(k) for k in text.replace(" ", "").split(",") if k.strip().isdigit()]
 
 
 def save_prim_cloth(sub_mesh, source):
@@ -1206,84 +1231,242 @@ def save_prim_cloth(sub_mesh, source):
     sub_mesh.cloth.cloth_data = list(source.data)
 
 
+class Cage:
+    """A cloth cage being exported: its particles and constraints, and how its imported particles map to them"""
+
+    def __init__(self, prim_obj, source):
+        self.prim_obj = prim_obj
+        self.number = cloth.cage_number(source.cloth_id)
+        sub_mesh = prim_obj.sub_mesh
+        vertices = sub_mesh.vertexBuffer.vertices
+        colors = [tuple(v.color) for v in vertices]
+        positions = np.array([v.position[:3] for v in vertices], dtype=np.float64)
+        tris = cloth.triangles(sub_mesh.indices)
+        self.order = cloth.particle_order(colors)
+        particle_of = {v: p for p, v in enumerate(self.order)}
+        self.positions = positions[self.order]
+        fixed = [v for v in range(len(vertices)) if colors[v][2] == 0]
+
+        self.settings, self.mask = cloth.DEFAULT_SETTINGS, 0
+        imported = None
+        if source.data and source.vertex_count and len(source.particles) == source.vertex_count:
+            self.settings, imported, self.mask = cloth.read_cage(source.data, source.vertex_count)
+        elif source.data and source.vertex_count:
+            self.settings, _, self.mask = cloth.read_cage(source.data, source.vertex_count)
+        self.imported_count = len(imported) if imported else 0
+
+        # imported particle -> particle now, through the imported vertex index of each vertex
+        keys = getattr(sub_mesh, "imported_keys", None)
+        keys = keys[0] if keys is not None else np.zeros(len(vertices), dtype=np.int32)
+        vertex_of_key = {}
+        for v, key in enumerate(keys):
+            vertex_of_key.setdefault(int(key) - 1, v)
+        self.from_imported = {}
+        hint = {}
+        if imported:
+            for old, key in enumerate(source.particles):
+                if key in vertex_of_key:
+                    self.from_imported[old] = particle_of[vertex_of_key[key]]
+            for old, constraint in enumerate(imported):
+                for slot, other in enumerate(constraint):
+                    if other != cloth.NONE and old in self.from_imported and other in self.from_imported:
+                        hint[(self.order[self.from_imported[old]], self.order[self.from_imported[other]])] = slot
+
+        slots, missed, left = cloth.neighbour_slots(tris, hint)
+        quads, _ = cloth.pair_triangles(tris)
+        unchanged = (
+            imported
+            and len(self.from_imported) == len(imported) == len(vertices)
+            and cloth.topology(tris, [int(k) - 1 for k in keys]) == source.topology
+        )
+        if unchanged:
+            self.constraints = [None] * len(imported)
+            for old, constraint in enumerate(imported):
+                self.constraints[self.from_imported[old]] = tuple(
+                    cloth.NONE if other == cloth.NONE else self.from_imported[other] for other in constraint
+                )
+        else:
+            self.constraints = cloth.rotate_grid(
+                cloth.constraints_from_slots(self.order, slots),
+                len(fixed),
+                set(self.from_imported.values()) if hint else (),
+            )
+            print(
+                "Cloth cage %d: built its constraints from its %d quads%s%s"
+                % (
+                    self.number,
+                    len(quads),
+                    ", %d triangles are not in a quad and are left out" % left if left else "",
+                    ", %d constraints are left out around vertices that are not in 4 quads" % missed
+                    if missed
+                    else "",
+                )
+            )
+        if not fixed:
+            print("Cloth cage %d has no vertex with blue 0, nothing holds it to the body" % self.number)
+        split = len(vertices) - len(np.unique(positions.round(6), axis=0))
+        if split:
+            print(
+                "Cloth cage %d: %d vertices share their position with another vertex, and the cloth tears there."
+                " Merge them (Mesh > Clean Up > Merge by Distance)" % (self.number, split)
+            )
+        self.quads = np.array([[particle_of[v] for v in q] for q in quads], dtype=np.int64).reshape(-1, 4)
+        self.neighbours = [set(c) for c in self.constraints]
+
+    def write(self, mask):
+        sub_mesh = self.prim_obj.sub_mesh
+        sub_mesh.cloth = format.ClothData()
+        sub_mesh.cloth.cloth_data = list(cloth.write_cage(self.settings, self.constraints, mask))
+
+
 def save_cloth(cloth_meshes):
     """
-    Cloth cages keep their imported cloth data. Meshes that follow cloth get a record per vertex:
-    vertices that did not move keep their imported record, the others are bound to the nearest cage quad
+    Cloth cages get their settings, their constraints (rebuilt from their quads when the cage changed) and
+    which meshes follow them. Meshes that follow cloth get a cloth id for the set of cages they follow, and a
+    record per vertex: vertices that did not move keep their imported record, the others are bound to the
+    nearest cage quad
     """
-    cage_of = {}
+    cages = {}
     for prim_obj, source in cloth_meshes:
-        if cloth.is_cage(source.cloth_id):
-            save_prim_cloth(prim_obj.sub_mesh, source)
-            if source.mesh_index >= 0:
-                cage_of[source.mesh_index] = prim_obj
+        if not cloth.is_cage(source.cloth_id):
+            continue
+        number = cloth.cage_number(source.cloth_id)
+        if number == 0 or number in cages:
+            print(
+                "%s: dropping its cloth, cloth cage number %d is %s"
+                % (source.name, number, "not allowed" if number == 0 else "used by another cage")
+            )
+            prim_obj.cloth_id = format.PrimMeshClothId(0)
+            continue
+        cages[number] = Cage(prim_obj, source)
 
+    followers = []
     for prim_obj, source in cloth_meshes:
         if cloth.is_cage(source.cloth_id):
             continue
         if not source.cages:
             save_prim_cloth(prim_obj.sub_mesh, source)
             continue
-        cages = [cage_of.get(k) for k in source.cages]
-        if any(c is None or c.sub_mesh.cloth == -1 for c in cages):
+        missing = [n for n in source.cages if n not in cages]
+        if missing:
             print(
-                "Mesh %d: dropping its cloth, cloth cages %s are missing or changed"
-                % (source.mesh_index, source.cages)
+                "%s: dropping its cloth, there is no cloth cage %s"
+                % (source.name, ", ".join(str(n) for n in missing))
             )
+            prim_obj.cloth_id = format.PrimMeshClothId(0)
             continue
-        particles, quads = [], []
-        for cage in cages:
-            cage_particles, cage_quads = cloth.cage_particles(cage.sub_mesh)
-            quads.append(cage_quads + sum(len(p) for p in particles))
-            particles.append(cage_particles)
-        particles = np.concatenate(particles)
-        quads = np.concatenate(quads)
+        followers.append((prim_obj, source))
 
-        sub_mesh = prim_obj.sub_mesh
-        vertices = sub_mesh.vertexBuffer.vertices
-        points = np.array([v.position[:3] for v in vertices], dtype=np.float64)
-        blues = [int(v.color[2]) for v in vertices]
-        imported = []
-        if source.data and len(source.data) == cloth.RECORD.size * source.vertex_count:
-            imported = cloth.read_records(source.data, source.vertex_count)
-        keys = getattr(sub_mesh, "imported_keys", None)
-        if keys is None:
-            keys = (np.zeros(len(vertices), dtype=np.int32), np.ones(len(vertices), dtype=bool))
-        keys, moved = keys
+    # a cloth id for each set of cages, keeping the imported ones where they still fit
+    reserved = set()
+    for cage in cages.values():
+        reserved.update(k + 1 for k in range(32) if cage.mask >> k & 1)
+    set_of_id = {}
+    id_of_set = {}
+    for prim_obj, source in followers:
+        cage_set = tuple(source.cages)
+        if cage_set in id_of_set:
+            continue
+        if 1 <= source.cloth_id <= 32 and source.cloth_id not in set_of_id:
+            cloth_id = source.cloth_id
+        else:
+            free = [k for k in range(1, 33) if k not in set_of_id]
+            unreserved = [k for k in free if k not in reserved]
+            if not free:
+                print("%s: dropping its cloth, too many sets of cloth cages" % source.name)
+                continue
+            cloth_id = (unreserved or free)[0]
+        set_of_id[cloth_id] = cage_set
+        id_of_set[cage_set] = cloth_id
 
-        extras = default_cloth_extras(points, keys, imported)
-        records = [None] * len(vertices)
-        for i in range(len(vertices)):
-            if 0 < keys[i] <= len(imported) and not moved[i]:
-                record = imported[keys[i] - 1]
-                if record[0] == 0xFFFF or blues[i] == 0:
-                    records[i] = cloth.UNBOUND
-                else:
-                    records[i] = record[:8] + (blues[i], blues[i]) + record[10:]
-        todo = [i for i, r in enumerate(records) if r is None]
-        if todo:
-            bound, too_far = cloth.bind(
-                points[todo],
-                [blues[i] for i in todo],
-                [extras[i] for i in todo],
-                particles,
-                quads,
-                CLOTH_MAX_DISTANCE,
+    used = sum(1 << (k - 1) for k in set_of_id)
+    for number, cage in cages.items():
+        mask = cage.mask & ~used
+        for cloth_id, cage_set in set_of_id.items():
+            if number in cage_set:
+                mask |= 1 << (cloth_id - 1)
+        cage.write(mask)
+
+    for prim_obj, source in followers:
+        cage_set = tuple(source.cages)
+        if cage_set not in id_of_set:
+            prim_obj.cloth_id = format.PrimMeshClothId(0)
+            continue
+        prim_obj.cloth_id = format.PrimMeshClothId(id_of_set[cage_set])
+        save_follower(prim_obj, source, [cages[n] for n in cage_set], cages)
+
+
+def save_follower(prim_obj, source, followed, cages):
+    """The records of a mesh that follows the cages followed"""
+    particles, quads, offset, neighbours = [], [], {}, []
+    for cage in followed:
+        offset[cage.number] = sum(len(p) for p in particles)
+        quads.append(cage.quads + offset[cage.number])
+        particles.append(cage.positions)
+        neighbours.extend({k + offset[cage.number] for k in n if k != cloth.NONE} for n in cage.neighbours)
+    particles = np.concatenate(particles)
+    quads = np.concatenate(quads)
+
+    # imported particle index -> particle index now
+    from_imported = {}
+    start = 0
+    for number in source.imported_cages:
+        cage = cages.get(number)
+        if cage is None or not cage.imported_count:
+            from_imported = None
+            break
+        if number in offset:
+            for old, new in cage.from_imported.items():
+                from_imported[start + old] = offset[number] + new
+        start += cage.imported_count
+
+    sub_mesh = prim_obj.sub_mesh
+    vertices = sub_mesh.vertexBuffer.vertices
+    points = np.array([v.position[:3] for v in vertices], dtype=np.float64)
+    blues = [int(v.color[2]) for v in vertices]
+    imported = []
+    if from_imported is not None and source.data and len(source.data) == cloth.RECORD.size * source.vertex_count:
+        imported = cloth.read_records(source.data, source.vertex_count)
+    keys = getattr(sub_mesh, "imported_keys", None)
+    if keys is None:
+        keys = (np.zeros(len(vertices), dtype=np.int32), np.ones(len(vertices), dtype=bool))
+    keys, moved = keys
+
+    extras = default_cloth_extras(points, keys, imported)
+    records = [None] * len(vertices)
+    for i in range(len(vertices)):
+        if not (0 < keys[i] <= len(imported)) or moved[i]:
+            continue
+        record = imported[keys[i] - 1]
+        if record[0] == 0xFFFF or blues[i] == 0:
+            records[i] = cloth.UNBOUND
+            continue
+        corners = [from_imported.get(k) for k in record[:4]]
+        if None in corners or any(b not in neighbours[a] for a in corners for b in corners if a != b):
+            continue
+        records[i] = tuple(corners) + record[4:8] + (blues[i], blues[i]) + record[10:]
+    todo = [i for i, r in enumerate(records) if r is None]
+    if todo:
+        bound, too_far = cloth.bind(
+            points[todo],
+            [blues[i] for i in todo],
+            [extras[i] for i in todo],
+            particles,
+            quads,
+            CLOTH_MAX_DISTANCE,
+        )
+        for i, record in zip(todo, bound):
+            records[i] = record
+        print(
+            "%s: bound %d vertices to its cloth cages%s"
+            % (
+                source.name,
+                sum(1 for r in bound if r[0] != 0xFFFF),
+                ", %d are too far from them and do not follow the cloth" % too_far if too_far else "",
             )
-            for i, record in zip(todo, bound):
-                records[i] = record
-            print(
-                "Mesh %d: bound %d edited vertices to its cloth cages%s"
-                % (
-                    source.mesh_index,
-                    sum(1 for r in bound if r[0] != 0xFFFF),
-                    ", %d are too far from them and do not follow the cloth" % too_far
-                    if too_far
-                    else "",
-                )
-            )
-        sub_mesh.cloth = format.ClothData()
-        sub_mesh.cloth.cloth_data = list(cloth.write_records(records))
+        )
+    sub_mesh.cloth = format.ClothData()
+    sub_mesh.cloth.cloth_data = list(cloth.write_records(records))
 
 
 # How far from its cloth cage a vertex can be and still follow it

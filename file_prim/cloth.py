@@ -1,22 +1,30 @@
 """
 Cloth in weighted PRIMs.
 
-A mesh whose cloth id has the 0x80 bit is a cloth cage: a low resolution mesh the game simulates as particles.
-Its cloth block holds the simulation settings and constraints, written back unchanged.
+A mesh whose cloth id has the 0x80 bit is a cloth cage: a low resolution grid of quads the game simulates as
+particles. The low 6 bits of its cloth id are its number. Its cloth block is:
+    u16 size of the settings, u16 version (2), u32 size of the constraints
+    settings: gravity, frequency, stiffness and so on, 148 bytes, or none
+    constraints: per particle, 8 u16 particle indices (0xFFFF for none), its neighbours on the quad grid,
+        in slots going around it: slot s and s + 4 point in opposite directions, even slots along quad
+        edges, odd slots across quad diagonals, turned by where the fixed particles are
+    u32 mask: bit k set when meshes with cloth id k + 1 follow this cage
+    8 zero bytes
 
-Other meshes with cloth data follow one or more cages. They store a 20 byte record per vertex:
-four particle indices (a quad of the cage), four bilinear weights summing to 65535,
+Particles are the cage's vertices ordered by group: blue 0 (fixed to the bones) first, then alpha 0, then the
+rest, each group in vertex order. Blue is how far a particle can move away from where the bones put it.
+
+Other meshes with cloth data follow the cages whose mask has their cloth id, and index the particles of those
+cages one after the other, in order of cage number. They store a 20 byte record per vertex:
+four particle indices (a quad of a cage), four bilinear weights summing to 65535,
 the vertex colour's blue channel twice (how much the vertex follows the cloth) and two more bytes.
 A vertex with blue 0 does not follow the cloth and has indices 0xFFFF and the rest 0.
-
-Particles are the cage's vertices ordered by group: blue 0 (fixed) first, then alpha 0, then the rest,
-each group in vertex order. A mesh that follows several cages indexes their particles one after the other,
-in order of the cages' cloth ids.
 
 This module does not use bpy.
 """
 
-import itertools
+import collections
+import hashlib
 import struct
 
 import numpy as np
@@ -24,6 +32,17 @@ import numpy as np
 RECORD = struct.Struct("<4H4H4B")
 UNBOUND = (0xFFFF,) * 4 + (0,) * 8
 CAGE_BIT = 0x80
+CAGE_VERSION = 2
+NONE = 0xFFFF
+
+# Settings of the jacket cage of 47's signature suit, for new cages
+DEFAULT_SETTINGS = bytes.fromhex(
+    "010000000000704200000000cdcc4c3d0000000000000000b81e1dc10000803f"
+    "cdcccc3d0000803f01000000000000000000003f0000003f000000000000803f"
+    "0000803f0000803f9976967e9a99993f9a99993f9a99993f0100000000000000"
+    "0200000000000000020000000400000006000000040000000001000100000000"
+    "cdcc4c3e9a99593f00000000000000000000003f"
+)
 
 
 def is_cage(cloth_id):
@@ -49,14 +68,49 @@ def cage_particles(sub_mesh):
     order = particle_order([v.color for v in vertices])
     particle_of = {v: p for p, v in enumerate(order)}
     positions = np.array([vertices[v].position[:3] for v in order], dtype=np.float64)
-    quads = []
-    idx = sub_mesh.indices
-    tris = [tuple(idx[k : k + 3]) for k in range(0, len(idx) - 2, 3)]
-    for a, b in zip(tris[0::2], tris[1::2]):
-        quad = quad_from_triangles(a, b)
-        if quad is not None:
-            quads.append([particle_of[v] for v in quad])
+    quads, _ = pair_triangles(triangles(sub_mesh.indices))
+    quads = [[particle_of[v] for v in quad] for quad in quads]
     return positions, np.array(quads, dtype=np.int64).reshape(-1, 4)
+
+
+def triangles(indices):
+    return [tuple(indices[k : k + 3]) for k in range(0, len(indices) - 2, 3)]
+
+
+def pair_triangles(tris):
+    """
+    The quads of a cage: pairs of triangles that share an edge, as loops in the triangles' winding.
+    Consecutive triangles are paired first, as the game does, then the rest by shared edges.
+    Returns the quads and the triangles left over
+    """
+    quads, left = [], []
+    t = 0
+    while t < len(tris):
+        quad = quad_from_triangles(tris[t], tris[t + 1]) if t + 1 < len(tris) else None
+        if quad is not None:
+            quads.append(quad)
+            t += 2
+        else:
+            left.append(tris[t])
+            t += 1
+    if len(left) > 1:
+        by_edge = collections.defaultdict(list)
+        for i, tri in enumerate(left):
+            for k in range(3):
+                by_edge[frozenset((tri[k], tri[(k + 1) % 3]))].append(i)
+        used = set()
+        for i, tri in enumerate(left):
+            if i in used:
+                continue
+            for k in range(3):
+                for j in by_edge[frozenset((tri[k], tri[(k + 1) % 3]))]:
+                    if j != i and j not in used and i not in used:
+                        quad = quad_from_triangles(tri, left[j])
+                        if quad is not None:
+                            quads.append(quad)
+                            used.update((i, j))
+        left = [tri for i, tri in enumerate(left) if i not in used]
+    return quads, left
 
 
 def quad_from_triangles(a, b):
@@ -166,30 +220,163 @@ def record_error(points, records, particles):
     return float(np.median(np.linalg.norm(placed - points[bound], axis=1)))
 
 
-def find_cages(points, records, cages, cloth_id, tolerance=0.05):
+def quad_pairs(tris):
+    """Every pair of vertices on a side or across a diagonal of a quad"""
+    pairs = set()
+    for a, b, c, d in pair_triangles(tris)[0]:
+        pairs.update(frozenset(p) for p in ((a, b), (b, c), (c, d), (d, a), (a, c), (b, d)))
+    return pairs
+
+
+def topology(tris, vertex_ids=None):
+    """A fingerprint of the quads of a cage, by vertex_ids (default: vertex index)"""
+    ids = (lambda v: v) if vertex_ids is None else vertex_ids.__getitem__
+    pairs = sorted(tuple(sorted(ids(v) for v in pair)) for pair in quad_pairs(tris))
+    return hashlib.sha1(repr(pairs).encode()).hexdigest()
+
+
+def read_cage(data, num_vertices):
+    """Settings, constraints (8 particle indices per particle) and follower mask of a cage's cloth block"""
+    data = bytes(data)
+    size = struct.unpack_from("<H", data, 0)[0]
+    settings = data[8 : 8 + size]
+    start = 8 + size
+    constraints = [struct.unpack_from("<8H", data, start + 16 * p) for p in range(num_vertices)]
+    mask = struct.unpack_from("<I", data, start + 16 * num_vertices)[0]
+    return settings, constraints, mask
+
+
+def write_cage(settings, constraints, mask):
+    return (
+        struct.pack("<HHI", len(settings), CAGE_VERSION, 16 * len(constraints))
+        + bytes(settings)
+        + b"".join(struct.pack("<8H", *c) for c in constraints)
+        + struct.pack("<I", mask)
+        + bytes(8)
+    )
+
+
+def followed_cages(cloth_id, masks):
+    """Numbers of the cages a mesh with this cloth id follows, given each cage number's mask"""
+    if not 1 <= cloth_id <= 32:
+        return []
+    return sorted(n for n, mask in masks.items() if mask >> (cloth_id - 1) & 1)
+
+
+def _slot_relations(quad, s):
+    a, b, c, d = quad
+    rel = [(a, b, s), (b, c, s + 2), (c, d, s + 4), (d, a, s + 6), (a, c, s + 1), (b, d, s + 3)]
+    return [(x, y, k % 8) for x, y, k in rel] + [(y, x, (k + 4) % 8) for x, y, k in rel]
+
+
+def neighbour_slots(tris, hint=None, start=2):
     """
-    Which cages (keys of cages, a dict key -> (cloth id, particles)) a mesh with these records follows.
-    Old style cages (no 0x40 bit) are chosen by number, the others by trying every combination.
-    Returns a list of keys in particle order, or None
+    The constraint slots of a cage from its triangles: a dict (vertex, vertex) -> slot.
+    Quads are numbered around in their winding, starting with slot start on the first edge of the first quad of
+    each connected part (2: then rotate_grid gives the game's own constraints). A part is turned to match hint, a dict (vertex, vertex) -> slot of an earlier version of
+    the cage, where it has one; turn the others with rotate_grid.
+    Returns the slots, how many could not be given (around vertices that are not in 4 quads),
+    and how many triangles are not in a quad
     """
-    bound = [r for r in records if r[0] != 0xFFFF]
-    if not bound:
-        return None
-    by_number = [k for k, (cid, _) in cages.items() if cage_number(cid) == cloth_id]
-    if by_number and not cages[by_number[0]][0] & 0x40:
-        return by_number
-    highest = max(max(r[:4]) for r in bound)
-    ordered = sorted(cages, key=lambda k: cage_number(cages[k][0]))
-    best = None
-    for count in range(1, min(len(ordered), 4) + 1):
-        for combo in itertools.combinations(ordered, count):
-            sizes = [len(cages[k][1]) for k in combo]
-            if sum(sizes) <= highest or sum(sizes[:-1]) > highest:
+    quads, left = pair_triangles(tris)
+    edge_quads = collections.defaultdict(list)
+    for qi, q in enumerate(quads):
+        for i in range(4):
+            edge_quads[frozenset((q[i], q[(i + 1) % 4]))].append((qi, i))
+    turn = [None] * len(quads)
+    parts = []
+    for seed in range(len(quads)):
+        if turn[seed] is not None:
+            continue
+        turn[seed] = start
+        members, stack = [seed], [seed]
+        while stack:
+            qi = stack.pop()
+            q = quads[qi]
+            for i in range(4):
+                u = q[i]
+                for qj, j in edge_quads[frozenset((u, q[(i + 1) % 4]))]:
+                    if turn[qj] is None:
+                        same = quads[qj][j] == u
+                        turn[qj] = (turn[qi] + 2 * i - 2 * j + (0 if same else 4)) % 8
+                        members.append(qj)
+                        stack.append(qj)
+        parts.append(members)
+    if hint:
+        for members in parts:
+            votes = collections.Counter()
+            for qi in members:
+                for x, y, k in _slot_relations(quads[qi], turn[qi]):
+                    if k % 2 == 0 and (x, y) in hint:
+                        votes[(hint[(x, y)] - k) % 8] += 1
+            if votes:
+                r = votes.most_common(1)[0][0]
+                for qi in members:
+                    turn[qi] = (turn[qi] + r) % 8
+
+    slots, taken, missed = {}, set(), 0
+    for qi, q in enumerate(quads):
+        for x, y, k in _slot_relations(q, turn[qi]):
+            if (x, y) in slots:
+                missed += slots[(x, y)] != k
+            elif (x, k) in taken:
+                missed += 1
+            else:
+                slots[(x, y)] = k
+                taken.add((x, k))
+    return slots, missed, len(left)
+
+
+def rotate_grid(constraints, num_fixed, keep=()):
+    """
+    Turns each connected part of a cage's constraints as the game's own tools do (ZCLOTH_SYSTEM::RotateGrid):
+    by counting how fixed particles (the first num_fixed) border the others. Parts with a particle in keep stay
+    """
+    n = len(constraints)
+    island = [-1] * n
+    islands = 0
+    for s in range(n):
+        if island[s] >= 0:
+            continue
+        island[s] = islands
+        stack = [s]
+        while stack:
+            p = stack.pop()
+            for q in constraints[p]:
+                if q != NONE and island[q] < 0:
+                    island[q] = islands
+                    stack.append(q)
+        islands += 1
+    constraints = list(constraints)
+    kept = {island[p] for p in keep}
+    for i in range(islands):
+        if i in kept:
+            continue
+        a = b = c = d = 0
+        for p in range(min(num_fixed, n)):
+            if island[p] != i:
                 continue
-            particles = np.concatenate([cages[k][1] for k in combo])
-            err = record_error(points, records, particles)
-            if best is None or err < best[0]:
-                best = (err, list(combo))
-    if best is None or best[0] > tolerance:
-        return None
-    return best[1]
+            fixed = [q != NONE and q < num_fixed for q in constraints[p]]
+            other = [q != NONE and q >= num_fixed for q in constraints[p]]
+            if fixed[2]:
+                a += other[4] and other[3]
+                b += other[0] and other[1]
+            if fixed[0]:
+                c += other[6] and other[7]
+                d += other[2] and other[1]
+        most = max(a, b, c, d)
+        r = 4 if most == a else 2 if most == d else 6 if most == c else 0
+        if r:
+            for p in range(n):
+                if island[p] == i:
+                    constraints[p] = tuple(constraints[p][(r + k) & 7] for k in range(8))
+    return constraints
+
+
+def constraints_from_slots(order, slots):
+    """Per particle, its 8 neighbour particles, from neighbour_slots"""
+    particle_of = {v: p for p, v in enumerate(order)}
+    constraints = [[NONE] * 8 for _ in order]
+    for (x, y), k in slots.items():
+        constraints[particle_of[x]][k] = particle_of[y]
+    return [tuple(c) for c in constraints]
