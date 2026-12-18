@@ -3,6 +3,7 @@ import bpy
 import numpy as np
 
 from . import format as prim_format
+from . import cloth
 from ..file_borg import format as borg_format
 from .. import io_binary
 
@@ -61,7 +62,31 @@ def load_prim(operator, context, collection, filepath, use_rig, rig_filepath):
         # coli testing
         # load_prim_coli(prim, prim_name, meshIndex)
 
+    assign_cloth_cages(prim, [obj.data for obj in objects])
+
     return objects
+
+
+def assign_cloth_cages(prim, meshes):
+    """Stores on every mesh that follows cloth which cloth cages it follows"""
+    objs = prim.header.object_table
+    cages = {
+        i: (o.cloth_id.bitfield, cloth.cage_particles(o.sub_mesh)[0])
+        for i, o in enumerate(objs)
+        if o.sub_mesh.cloth != -1 and cloth.is_cage(o.cloth_id.bitfield)
+    }
+    for i, o in enumerate(objs):
+        if o.sub_mesh.cloth == -1 or cloth.is_cage(o.cloth_id.bitfield):
+            continue
+        vertices = o.sub_mesh.vertexBuffer.vertices
+        records = cloth.read_records(o.sub_mesh.cloth.cloth_data, len(vertices))
+        points = np.array([v.position[:3] for v in vertices], dtype=np.float64)
+        keys = cloth.find_cages(points, records, cages, o.cloth_id.bitfield) if cages else None
+        if keys is None:
+            if any(r[0] != 0xFFFF for r in records):
+                print("Mesh %d follows cloth, but its cloth cages were not found" % i)
+            continue
+        meshes[i].prim_properties.cloth_cages = ",".join(str(k) for k in keys)
 
 
 def load_prim_coli(prim, prim_name: str, mesh_index: int):

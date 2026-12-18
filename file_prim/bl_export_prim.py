@@ -15,6 +15,7 @@ from .. import io_binary
 from .. import BlenderUI
 from ..file_aloc import format as aloc_format
 from ..file_mat import materials as mat_materials
+from . import cloth
 from .bl_import_prim import IMPORTED_VERTEX_INDEX, IMPORTED_POSITION, IMPORTED_FRAME
 
 HEADER_FLAGS_WRITTEN_FROM_PROPERTIES = 0x1 | 0x2 | 0x4 | 0x8 | 0x200
@@ -87,6 +88,7 @@ def save_prim(
             if prim.header.bone_rig_resource_index < 0:
                 prim.header.bone_rig_resource_index = 0
 
+        cloth_meshes = []
         for ob in mesh_obs:
             if (
                 not ob.name.startswith("BoxCollider")
@@ -169,7 +171,7 @@ def save_prim(
                 prim_obj.cloth_id = format.PrimMeshClothId(
                     ob.data.prim_properties.imported_cloth_id
                 )
-                save_prim_cloth(prim_obj.sub_mesh, ob.data.prim_properties)
+                cloth_meshes.append((prim_obj, ClothSource(ob.data.prim_properties)))
 
                 if ob.data.prim_properties.use_mesh_color:
                     prim_obj.sub_mesh.prim_object.properties.setColor1()
@@ -185,6 +187,8 @@ def save_prim(
 
                 prim.header.object_table.append(prim_obj)
                 ob.data = mesh_backup
+
+        save_cloth(cloth_meshes)
 
         flags = header_property_flags(collection, prim.header.object_table)
         if bone_lookup is not None:
@@ -515,6 +519,8 @@ def save_prim_sub_mesh(
     positions[:, 1] = locs[blender_idxs, 1]
     positions[:, 2] = locs[blender_idxs, 2]
     positions[:, 3] = locs[blender_idxs, 3]
+
+    prim_mesh.imported_keys = get_imported_keys(mesh, blender_idxs, positions)
 
     normals = np.empty((len(prim_dots), 4), dtype=np.float32)
     normals[:, 0] = prim_dots["nx"]
@@ -970,6 +976,20 @@ def header_property_flags(collection, prim_meshes):
     return flags
 
 
+def get_imported_keys(mesh, blender_idxs, positions):
+    """
+    The imported PRIM vertex (1-based) of every exported vertex, and whether it moved since import.
+    None when the mesh was not imported
+    """
+    names = (IMPORTED_VERTEX_INDEX, IMPORTED_POSITION)
+    if any(name not in mesh.attributes or mesh.attributes[name].domain != "POINT" for name in names):
+        return None
+    keys = read_vertex_attribute(mesh, IMPORTED_VERTEX_INDEX, "value", 1, np.int32)[blender_idxs]
+    imported = read_vertex_attribute(mesh, IMPORTED_POSITION, "vector", 3, np.float32)[blender_idxs]
+    moved = np.abs(imported - positions[:, :3]).max(axis=1) > 1e-5
+    return keys, moved
+
+
 def read_vertex_attribute(mesh, name, field, width, dtype):
     values = np.empty(len(mesh.vertices) * width, dtype=dtype)
     mesh.attributes[name].data.foreach_get(field, values)
@@ -1165,14 +1185,131 @@ def triangulate_object(obj):
     bm.free()
 
 
-def save_prim_cloth(sub_mesh, properties):
-    if not properties.imported_cloth_data:
+class ClothSource:
+    """The cloth properties of a mesh, read before the exporter restores the mesh"""
+
+    def __init__(self, properties):
+        self.mesh_index = properties.imported_mesh_index
+        self.cloth_id = properties.imported_cloth_id
+        self.data = bytes.fromhex(properties.imported_cloth_data)
+        self.vertex_count = properties.imported_cloth_vertex_count
+        self.cages = [int(k) for k in properties.cloth_cages.replace(" ", "").split(",") if k]
+
+
+def save_prim_cloth(sub_mesh, source):
+    if not source.data:
         return
-    if len(sub_mesh.vertexBuffer.vertices) != properties.imported_cloth_vertex_count:
+    if len(sub_mesh.vertexBuffer.vertices) != source.vertex_count:
         print("Dropping cloth data: vertex count changed since import")
         return
     sub_mesh.cloth = format.ClothData()
-    sub_mesh.cloth.cloth_data = list(bytes.fromhex(properties.imported_cloth_data))
+    sub_mesh.cloth.cloth_data = list(source.data)
+
+
+def save_cloth(cloth_meshes):
+    """
+    Cloth cages keep their imported cloth data. Meshes that follow cloth get a record per vertex:
+    vertices that did not move keep their imported record, the others are bound to the nearest cage quad
+    """
+    cage_of = {}
+    for prim_obj, source in cloth_meshes:
+        if cloth.is_cage(source.cloth_id):
+            save_prim_cloth(prim_obj.sub_mesh, source)
+            if source.mesh_index >= 0:
+                cage_of[source.mesh_index] = prim_obj
+
+    for prim_obj, source in cloth_meshes:
+        if cloth.is_cage(source.cloth_id):
+            continue
+        if not source.cages:
+            save_prim_cloth(prim_obj.sub_mesh, source)
+            continue
+        cages = [cage_of.get(k) for k in source.cages]
+        if any(c is None or c.sub_mesh.cloth == -1 for c in cages):
+            print(
+                "Mesh %d: dropping its cloth, cloth cages %s are missing or changed"
+                % (source.mesh_index, source.cages)
+            )
+            continue
+        particles, quads = [], []
+        for cage in cages:
+            cage_particles, cage_quads = cloth.cage_particles(cage.sub_mesh)
+            quads.append(cage_quads + sum(len(p) for p in particles))
+            particles.append(cage_particles)
+        particles = np.concatenate(particles)
+        quads = np.concatenate(quads)
+
+        sub_mesh = prim_obj.sub_mesh
+        vertices = sub_mesh.vertexBuffer.vertices
+        points = np.array([v.position[:3] for v in vertices], dtype=np.float64)
+        blues = [int(v.color[2]) for v in vertices]
+        imported = []
+        if source.data and len(source.data) == cloth.RECORD.size * source.vertex_count:
+            imported = cloth.read_records(source.data, source.vertex_count)
+        keys = getattr(sub_mesh, "imported_keys", None)
+        if keys is None:
+            keys = (np.zeros(len(vertices), dtype=np.int32), np.ones(len(vertices), dtype=bool))
+        keys, moved = keys
+
+        extras = default_cloth_extras(points, keys, imported)
+        records = [None] * len(vertices)
+        for i in range(len(vertices)):
+            if 0 < keys[i] <= len(imported) and not moved[i]:
+                record = imported[keys[i] - 1]
+                if record[0] == 0xFFFF or blues[i] == 0:
+                    records[i] = cloth.UNBOUND
+                else:
+                    records[i] = record[:8] + (blues[i], blues[i]) + record[10:]
+        todo = [i for i, r in enumerate(records) if r is None]
+        if todo:
+            bound, too_far = cloth.bind(
+                points[todo],
+                [blues[i] for i in todo],
+                [extras[i] for i in todo],
+                particles,
+                quads,
+                CLOTH_MAX_DISTANCE,
+            )
+            for i, record in zip(todo, bound):
+                records[i] = record
+            print(
+                "Mesh %d: bound %d edited vertices to its cloth cages%s"
+                % (
+                    source.mesh_index,
+                    sum(1 for r in bound if r[0] != 0xFFFF),
+                    ", %d are too far from them and do not follow the cloth" % too_far
+                    if too_far
+                    else "",
+                )
+            )
+        sub_mesh.cloth = format.ClothData()
+        sub_mesh.cloth.cloth_data = list(cloth.write_records(records))
+
+
+# How far from its cloth cage a vertex can be and still follow it
+CLOTH_MAX_DISTANCE = 0.1
+
+
+def default_cloth_extras(points, keys, imported):
+    """The last two record bytes for each vertex: its imported ones, else those of the nearest imported vertex"""
+    extras = [(0xFF, 0xFF)] * len(points)
+    known = [
+        i
+        for i in range(len(points))
+        if 0 < keys[i] <= len(imported) and imported[keys[i] - 1][0] != 0xFFFF
+    ]
+    if not known:
+        return extras
+    for i in known:
+        extras[i] = imported[keys[i] - 1][10:12]
+    if all(extras[i] == (0xFF, 0xFF) for i in known):
+        return extras
+    known_points = points[known]
+    for i in range(len(points)):
+        if extras[i] == (0xFF, 0xFF) and not (0 < keys[i] <= len(imported)):
+            nearest = known[int(np.linalg.norm(known_points - points[i], axis=1).argmin())]
+            extras[i] = extras[nearest]
+    return extras
 
 
 def save_prim_hitboxes(prim_mesh, bounds):

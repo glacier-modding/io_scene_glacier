@@ -629,8 +629,8 @@ class PrimProperties(PropertyGroup):
     )
 
     imported_cloth_id: IntProperty(
-        name="Imported Cloth ID",
-        description="Cloth flags of the imported mesh header",
+        name="Cloth ID",
+        description="Cloth ID of the mesh. Cloth cages have 0x80 set. A mesh that follows cloth cages needs the ID of a game mesh that follows the same cages",
         default=0,
         min=0,
     )
@@ -646,6 +646,12 @@ class PrimProperties(PropertyGroup):
         name="Imported Cloth Vertex Count",
         description="Vertex count the imported cloth block belongs to",
         default=0,
+    )
+
+    cloth_cages: StringProperty(
+        name="Cloth Cages",
+        description="Imported Mesh Index of each cloth cage this mesh follows, comma separated, in particle order. Filled in on import. Empty: the mesh does not follow cloth",
+        default="",
     )
 
     # properties found in PrimSubMesh
@@ -746,6 +752,12 @@ class GLACIER_PT_PrimPropertiesPanel(bpy.types.Panel):
         row = layout.row()
         row.prop(mesh.prim_properties, "mesh_color")
         row.enabled = mesh.prim_properties.use_mesh_color
+
+        row = layout.row()
+        row.prop(mesh.prim_properties, "imported_cloth_id")
+        if mesh.prim_properties.imported_cloth_id & 0x80 == 0:
+            row = layout.row()
+            row.prop(mesh.prim_properties, "cloth_cages")
 
         # TODO: add mesh buttons here
         # This will act as a temporary way to edit cloth. at least until a in-blender editor is made.
