@@ -987,7 +987,10 @@ def get_imported_frames(mesh):
     has_frame[np.unique(keys, return_index=True)[1]] = True
     has_frame &= keys > 0
 
-    positions = read_vertex_attribute(mesh, "position", "vector", 3, np.float32).astype(np.float64)
+    # mesh.vertices rather than the "position" attribute, which Blender only has from 3.5
+    positions = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", positions)
+    positions = positions.reshape(-1, 3).astype(np.float64)
     imported_positions = read_vertex_attribute(mesh, IMPORTED_POSITION, "vector", 3, np.float32).astype(np.float64)
     imported_positions[keys <= 0] = positions[keys <= 0]
     frames = [read_vertex_attribute(mesh, name, "vector", 3, np.float32).astype(np.float64) for name in IMPORTED_FRAME]
