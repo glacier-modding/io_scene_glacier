@@ -49,7 +49,9 @@ def save_prim(
     material_jsons = mat_materials.Materials()
     hash_list_entries = {}
 
-    if export_all_collections:
+    # "Export All Collections" is a scene export option, the plain PRIM export
+    # hides it and writes only the chosen collection to the chosen file
+    if export_scene and export_all_collections:
         for collection in bpy.data.scenes[0].collection.children:
             collections.append(collection)
     else:
@@ -72,7 +74,12 @@ def save_prim(
                 export_dir += os.sep.encode() + collection_name.encode()
                 if not os.path.exists(export_dir):
                     os.system('mkdir "' + export_dir.decode() + '"')
-        mesh_obs = [o for o in collection.all_objects if o.type == "MESH"]
+        # meshes without faces have nothing to draw and no UVs for tangents
+        mesh_obs = [
+            o
+            for o in collection.all_objects
+            if o.type == "MESH" and len(o.data.polygons)
+        ]
 
         bone_lookup = None
         if is_weighted(collection, mesh_obs):

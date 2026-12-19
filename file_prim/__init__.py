@@ -228,6 +228,8 @@ class ExportPRIM(bpy.types.Operator, ExportHelper):
             if coll_name[0] == bpy.context.collection.name:
                 items[0], items[i] = items[i], items[0]
 
+        # Blender needs the strings of dynamic enum items kept alive
+        ExportPRIM._collection_items = items
         return items
 
     export_collection: EnumProperty(
