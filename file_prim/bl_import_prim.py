@@ -3,6 +3,7 @@ import bpy
 import numpy as np
 
 from . import format as prim_format
+from . import cloth
 from ..file_borg import format as borg_format
 from .. import io_binary
 
@@ -61,7 +62,31 @@ def load_prim(operator, context, collection, filepath, use_rig, rig_filepath):
         # coli testing
         # load_prim_coli(prim, prim_name, meshIndex)
 
+    assign_cloth_cages(prim, [obj.data for obj in objects])
+
     return objects
+
+
+def assign_cloth_cages(prim, meshes):
+    """Stores the particle order of every cloth cage, and on every mesh that follows cloth which cages it follows"""
+    objs = prim.header.object_table
+    masks = {}
+    for i, o in enumerate(objs):
+        if o.sub_mesh.cloth == -1 or not cloth.is_cage(o.cloth_id.bitfield):
+            continue
+        vertices = o.sub_mesh.vertexBuffer.vertices
+        masks[cloth.cage_number(o.cloth_id.bitfield)] = cloth.read_cage(o.sub_mesh.cloth.cloth_data, len(vertices))[2]
+        order = cloth.particle_order([v.color for v in vertices])
+        meshes[i].prim_properties.imported_cloth_particles = ",".join(str(v) for v in order)
+        meshes[i].prim_properties.imported_cloth_topology = cloth.topology(cloth.triangles(o.sub_mesh.indices))
+    for i, o in enumerate(objs):
+        if o.sub_mesh.cloth == -1 or cloth.is_cage(o.cloth_id.bitfield):
+            continue
+        numbers = ",".join(str(n) for n in cloth.followed_cages(o.cloth_id.bitfield, masks))
+        if not numbers:
+            print("Mesh %d follows cloth, but none of the cloth cages drive it" % i)
+        meshes[i].prim_properties.cloth_cages = numbers
+        meshes[i].prim_properties.imported_cloth_cages = numbers
 
 
 def load_prim_coli(prim, prim_name: str, mesh_index: int):
@@ -259,14 +284,21 @@ def load_prim_mesh(prim, borg, prim_name: str, mesh_index: int):
 IMPORTED_VERTEX_INDEX = "prim_vertex_index"
 IMPORTED_POSITION = "prim_imported_position"
 IMPORTED_FRAME = ("prim_normal", "prim_tangent", "prim_bitangent")
+# A scrambled copy of the PRIM index. Blender fills attributes of new vertices with a blend of their
+# neighbours' values (subdividing, for example), which keeps the index looking valid but breaks this check.
+IMPORTED_VERTEX_CHECK = "prim_vertex_check"
+
+
+def vertex_check(indices):
+    return (np.asarray(indices, dtype=np.int64) * 2654435761 % 2147483647).astype(np.int32)
 
 
 def store_imported_vertex_data(mesh, vertices):
     """Keeps each vertex's PRIM index, position and tangent frame so the exporter can reproduce them"""
     # Stored 1-based so that vertices Blender creates later, which get 0, are recognisable.
-    mesh.attributes.new(IMPORTED_VERTEX_INDEX, "INT", "POINT").data.foreach_set(
-        "value", np.arange(1, len(vertices) + 1, dtype=np.int32)
-    )
+    indices = np.arange(1, len(vertices) + 1, dtype=np.int32)
+    mesh.attributes.new(IMPORTED_VERTEX_INDEX, "INT", "POINT").data.foreach_set("value", indices)
+    mesh.attributes.new(IMPORTED_VERTEX_CHECK, "INT", "POINT").data.foreach_set("value", vertex_check(indices))
     columns = {
         IMPORTED_POSITION: [v.position[:3] for v in vertices],
         IMPORTED_FRAME[0]: [v.normal[:3] for v in vertices],

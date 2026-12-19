@@ -1,24 +1,17 @@
-from . import Animation
+"""Kept for scripts that used the first animation importer, see Animation.py"""
+
+from .Animation import Animation
 
 
 class GlacierEngine:
-    def import_animation(self, object, mjba_path, mrtr_path):
-        try:
-            self.quaternion_to_try += 1
-        except AttributeError:
-            self.quaternion_to_try = 0
-        print("Trying:", self.quaternion_to_try)
-        try:
-            del self.animation
-            self.animation = Animation(object, mjba_path, mrtr_path)
-            self.animation.import_animation(self.quaternion_to_try)
-            self.animation.apply_animation()
-        except AttributeError:
-            self.animation = Animation(object, mjba_path, mrtr_path)
-            self.animation.import_animation(self.quaternion_to_try)
-            self.animation.apply_animation()
+    def __init__(self):
+        self.animation = None
 
-    def export_animation(self, object):
-        # self.animation = Animation(object, mjba_path, mrtr_path)
-        # self.animation.export_animation()
-        pass
+    def import_animation(self, object, mjba_path, mrtr_path=""):
+        self.animation = Animation(object, mjba_path, mrtr_path)
+        return self.animation.import_animation()
+
+    def export_animation(self, object, filepath=None):
+        if self.animation is None:
+            raise RuntimeError("Import an animation first, its MJBA is needed to export")
+        return self.animation.export_animation(object, filepath)

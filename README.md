@@ -1,4 +1,4 @@
-<a href="https://glaciermodding.org/docs/blender/">
+<a href="https://glaciermodding.org/docs/modding/hitman/tools/blender/">
 	<img src="https://img.shields.io/badge/docusaurus-glaciermodding.org-brightgreen" />
 </a>
 
@@ -23,7 +23,7 @@ The addon supports the following formats:
 | .linkedprim   | Linked RenderPrimitive         |    Yes     |     No     |
 | .borg         | AnimationBoneData              |    Yes     |     No     |
 | .aloc         | Physics                        |     No     |     Yes    |
-| .mjba         | MorphemeJointBoneAnimationData |     No     |     No     |
+| .mjba         | MorphemeJointBoneAnimationData |    Yes     |    Yes     |
 | .mrtr         | MorphemeRuntimeRig             |     No     |     No     |
 | .vtxd         | VertexData                     |     No     |     No     |
  
