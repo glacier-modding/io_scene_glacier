@@ -303,5 +303,7 @@ def load_borg(operator, context, filepath):
         getattr(bones[i], "bl_bone_name", bones[i].name.decode("utf-8"))
         for i in range(len(bones))
     ]
+    # The face poses of the BORG blend facial animations (see file_mjba/bl_face.py)
+    amt["glacier_borg"] = os.path.abspath(filepath)
     bpy.data.objects.remove(blender_arma)
     return amt

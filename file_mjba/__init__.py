@@ -29,6 +29,13 @@ class MjbaSettings(PropertyGroup):
         subtype="FILE_PATH",
     )
 
+    borg_path: StringProperty(
+        name="Face Poses (BORG)",
+        description="The BORG of the character, it has the face poses that the facial "
+        "animation blends. Leave empty to use the BORG the armature was imported with",
+        subtype="FILE_PATH",
+    )
+
 
 def active_armature(context):
     obj = context.object

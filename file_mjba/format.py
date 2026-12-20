@@ -35,6 +35,8 @@ import struct
 
 import numpy as np
 
+from .face import FaceAnimation
+
 PAD = b"\xcd"
 POSITION_STEPS = 1 << 20
 
@@ -109,7 +111,8 @@ class Mjba:
         self.bind = None  # (post rot, pre rot, pre pos, post pos) or None
         self.trajectory = None  # [frame, rotation xyzw + position xyz + 0]
         self._header = b""
-        self._events = b""
+        self.face = None  # FaceAnimation
+        self.has_trajectory = True
 
     @property
     def frame_count(self):
