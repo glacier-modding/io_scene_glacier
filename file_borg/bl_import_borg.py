@@ -298,6 +298,13 @@ def load_borg(operator, context, filepath):
         pose_bone.scale = s
 
     amt = blender_arma.data
+    # The bind pose of a bone is its rest pose turned by this rotation (the rest pose is
+    # turned to look nicer), needed to save the BORG again
+    for id in bone_ids:
+        bone = bones[id]
+        rest = amt.bones[bone.bl_bone_name].matrix_local.to_3x3()
+        offset = rest.transposed() @ bone.bind_arma_mat.to_3x3()
+        amt.bones[bone.bl_bone_name]["glacier_bind"] = list(offset.to_quaternion())
     # Weighted meshes refer to bones by their index in the BORG
     amt["glacier_bone_order"] = [
         getattr(bones[i], "bl_bone_name", bones[i].name.decode("utf-8"))
