@@ -278,6 +278,126 @@ class BoxColi:
         br.align(4)
 
 
+
+class LinkedBoneInfo:
+    """
+    The bones of a linked mesh, whose triangles are in the order of their bones: the highest
+    bone, a mask of the bones, and how many indices each has
+    """
+
+    def __init__(self):
+        self.bones = []  # (bone, number of indices)
+
+    def read(self, br):
+        size = br.readUShort()
+        count = br.readUShort()
+        br.readUInt()  # highest bone
+        mask = br.readUIntVec(3)
+        counts = [br.readUInt()]
+        for _ in range(count - 1):
+            br.readUInt()  # start
+            counts.append(br.readUInt())
+        bones = [b for b in range(96) if mask[b // 32] >> (b % 32) & 1]
+        self.bones = list(zip(bones, counts))
+
+    def write(self, br):
+        bones = [b for b, _ in self.bones]
+        mask = [0, 0, 0]
+        for b in bones:
+            if b >= 96:
+                raise ValueError(
+                    "Bone index %d is too high for a linked mesh, which can follow the first 96 bones" % b
+                )
+            mask[b // 32] |= 1 << (b % 32)
+        br.writeUShort(20 + 4 + 8 * (len(bones) - 1))
+        br.writeUShort(len(bones))
+        br.writeUInt(max(bones) if bones else 0)
+        br.writeUIntVec(mask)
+        start = 0
+        for i, (_, n) in enumerate(self.bones):
+            if i:
+                br.writeUInt(start)
+            br.writeUInt(n)
+            start += n
+        br.align(16)
+
+
+class LinkedCollision:
+    """
+    The collision of a linked mesh: a BoxColi for the triangles of each of its bones
+    """
+
+    def __init__(self):
+        self.chunks = 0
+        self.boxes = []  # BoxColi
+        self.triangles = []  # number of triangles of each
+
+    def read(self, br):
+        start = br.tell()
+        br.readUShort()  # size
+        count = br.readUShort()
+        self.chunks = br.readUShort()
+        offsets = [br.readUShort() for _ in range(count)]
+        self.triangles = [br.readUShort() for _ in range(count)]
+        self.boxes = []
+        for offset in offsets:
+            br.seek(start + offset)
+            box = BoxColi()
+            box.read(br)
+            self.boxes.append(box)
+
+    def write(self, br):
+        out = io.BytesIO()
+        b = type(br)(out)
+        header = 6 + 4 * len(self.boxes)
+        offsets = []
+        position = (header + 15) & ~15
+        for box in self.boxes:
+            offsets.append(position)
+            position = (position + 4 + 6 * len(box.box_entries) + 15) & ~15
+        b.writeUShort(position)
+        b.writeUShort(len(self.boxes))
+        b.writeUShort(self.chunks)
+        for offset in offsets:
+            b.writeUShort(offset)
+        for n in self.triangles:
+            b.writeUShort(n)
+        for offset, box in zip(offsets, self.boxes):
+            b.writeUByteVec([0] * (offset - out.tell()))
+            box.write(b)
+        b.writeUByteVec([0] * (position - out.tell()))
+        br.writeUByteVec(list(out.getvalue()))
+
+    @staticmethod
+    def build(positions, triangles, triangle_bones, bb_min, bb_max, tri_per_chunk=0x20):
+        """From the triangles of the mesh, in the order of their bones"""
+        coll = LinkedCollision()
+        diff = [bb_max[i] - bb_min[i] for i in range(3)]
+
+        def quantize(value, axis):
+            if diff[axis] == 0:
+                return 0
+            return max(0, min(255, int(round((value - bb_min[axis]) * 255 / diff[axis]))))
+
+        groups = []
+        for t, bone in zip(triangles, triangle_bones):
+            if not groups or groups[-1][0] != bone:
+                groups.append((bone, []))
+            groups[-1][1].append(t)
+        for _, tris in groups:
+            box = BoxColi()
+            box.tri_per_chunk = tri_per_chunk
+            for c in range(0, len(tris), tri_per_chunk):
+                corners = [positions[v] for t in tris[c : c + tri_per_chunk] for v in t]
+                entry = BoxColiEntry()
+                entry.min = [quantize(min(p[i] for p in corners), i) for i in range(3)]
+                entry.max = [quantize(max(p[i] for p in corners), i) for i in range(3)]
+                box.box_entries.append(entry)
+            coll.boxes.append(box)
+            coll.triangles.append(len(tris))
+        coll.chunks = (sum(len(b.box_entries) for b in coll.boxes) + 3) & ~3
+        return coll
+
 class Vertex:
     """A vertex with all field found inside a RenderPrimitive file"""
 
@@ -447,11 +567,27 @@ class PrimMesh:
         br.seek(
             old_offset
         )  # reset offset to end of header, this is required for WeightedPrimMesh
+        if self.prim_object.sub_type == PrimObjectSubtype.Linked:
+            # like the bone data of weighted meshes, a table of the bones
+            num_copy_bones, copy_bones, bone_indices, info_offset = br.readUIntVec(4)
+            br.seek(info_offset)
+            self.linked_info = LinkedBoneInfo()
+            self.linked_info.read(br)
+            br.seek(old_offset + 16)
 
     def write(self, br, flags):
+        if self.game == "KNT":
+            return self.write_knt(br, flags)
         self.update()
 
+        linked = self.prim_object.sub_type == PrimObjectSubtype.Linked
+        if linked and getattr(self, "linked_info", None) is None:
+            self.build_linked_tables()
+
         sub_mesh_offset = self.sub_mesh.write(br, self, flags)
+
+        if linked:
+            info_offset = write_shared(br, "linked bones", self.linked_info.write)
 
         header_offset = br.tell()
 
@@ -464,6 +600,9 @@ class PrimMesh:
         br.writeFloatVec(self.tex_scale_bias)
 
         self.cloth_id.write(br)
+
+        if linked:
+            br.writeUIntVec([0, 0, 0, info_offset])
 
         br.align(16)
 
@@ -1159,6 +1298,8 @@ class PrimSubMesh:
 
         # detour for collision info
         br.seek(collision_offset)
+        if mesh.prim_object.sub_type == PrimObjectSubtype.Linked:
+            self.collision = LinkedCollision()
         self.collision.read(br)
 
         # The cloth block is kept as bytes here, cloth.py reads and writes what is in it
@@ -1187,12 +1328,18 @@ class PrimSubMesh:
             self.collision.write(b)
             b.align(16)
 
-        index_offset = write_shared(br, "indices", write_indices)
-        vert_offset = write_shared(br, "vertices", write_vertices)
         cloth_offset = 0
-        if self.cloth != -1:
-            cloth_offset = write_shared(br, "cloth", write_cloth)
-        coll_offset = write_shared(br, "collision", write_collision)
+        if mesh.prim_object.sub_type == PrimObjectSubtype.Linked:
+            # the game has the collision of linked meshes first
+            coll_offset = write_shared(br, "collision", write_collision)
+            index_offset = write_shared(br, "indices", write_indices)
+            vert_offset = write_shared(br, "vertices", write_vertices)
+        else:
+            index_offset = write_shared(br, "indices", write_indices)
+            vert_offset = write_shared(br, "vertices", write_vertices)
+            if self.cloth != -1:
+                cloth_offset = write_shared(br, "cloth", write_cloth)
+            coll_offset = write_shared(br, "collision", write_collision)
         header_offset = write_shared(
             br,
             "submesh",

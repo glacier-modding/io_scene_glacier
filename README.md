@@ -21,7 +21,7 @@ The addon supports the following formats:
 | ------------- | ------------------------------ | :--------: | :--------: |
 | .prim         | Standard RenderPrimitive       |    Yes     |    Yes     |
 | .weightedprim | Weighted RenderPrimitive       |    Yes     |    Yes     |
-| .linkedprim   | Linked RenderPrimitive         |    Yes     |     No     |
+| .linkedprim   | Linked RenderPrimitive         |    Yes     |    Yes     |
 | .borg         | AnimationBoneData              |    Yes     |    Yes     |
 | .aloc         | Physics                        |     No     |     Yes    |
 | .mjba         | MorphemeJointBoneAnimationData |    Yes     |    Yes     |

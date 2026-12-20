@@ -149,6 +149,14 @@ def load_prim_mesh(prim, borg, prim_name: str, mesh_index: int):
         num_joint_sets = 2
 
     sub_mesh = prim.header.object_table[mesh_index].sub_mesh
+    # Each part of a linked mesh follows one bone, kept in the w of its vertices
+    linked = (
+        use_rig
+        and prim.header.object_table[mesh_index].prim_object.sub_type
+        == prim_format.PrimObjectSubtype.Linked
+    )
+    if linked:
+        num_joint_sets = 1
 
     vert_joints = [
         [[0] * 4 for _ in range(len(sub_mesh.vertexBuffer.vertices))]
@@ -164,6 +172,10 @@ def load_prim_mesh(prim, borg, prim_name: str, mesh_index: int):
     for i, vert in enumerate(sub_mesh.vertexBuffer.vertices):
         vert_locs.extend([vert.position[0], vert.position[1], vert.position[2]])
 
+        if linked:
+            vert_joints[0][i] = [int(round(vert.position[3])), 0, 0, 0]
+            vert_weights[0][i] = [1, 0, 0, 0]
+            continue
         for j in range(num_joint_sets):
             vert_joints[j][i] = vert.joint[j]
             vert_weights[j][i] = vert.weight[j]
@@ -232,6 +244,10 @@ def load_prim_mesh(prim, borg, prim_name: str, mesh_index: int):
     mesh.update()
 
     store_imported_vertex_data(mesh, sub_mesh.vertexBuffer.vertices)
+    if prim.header.object_table[mesh_index].prim_object.sub_type == prim_format.PrimObjectSubtype.Linked:
+        mesh.attributes.new("glacier_linked_bone", "INT", "POINT").data.foreach_set(
+            "value", [int(round(v.position[3])) for v in sub_mesh.vertexBuffer.vertices]
+        )
 
     # write the additional properties to the blender structure
     prim_mesh_obj = prim.header.object_table[mesh_index].prim_object

@@ -23,6 +23,10 @@ HEADER_FLAG_HAS_FRAMES = 0x2
 HEADER_FLAG_HIGH_RESOLUTION = 0x200
 # has bones, has frames, weighted, use bounds: as in the game's weighted prims
 HEADER_FLAGS_WEIGHTED = 0x10B
+# has bones, has frames, linked
+HEADER_FLAGS_LINKED = 0x7
+# The bone each vertex of a linked mesh follows, kept on import for meshes imported without a rig
+LINKED_BONE = "glacier_linked_bone"
 FRAME_TURN_EPSILON = 1e-6
 
 
@@ -84,7 +88,13 @@ def save_prim(
         ]
 
         bone_lookup = None
-        if is_weighted(collection, mesh_obs):
+        linked = is_linked(collection, mesh_obs)
+        if linked:
+            # the bone of each vertex, from its vertex groups, or the one it was imported with
+            bone_lookup = get_bone_lookup(mesh_obs)
+            if prim.header.bone_rig_resource_index < 0:
+                prim.header.bone_rig_resource_index = 0
+        elif is_weighted(collection, mesh_obs):
             bone_lookup = get_bone_lookup(mesh_obs)
             if bone_lookup is None:
                 BlenderUI.MessageBox(
@@ -106,11 +116,15 @@ def save_prim(
                 and not ob.name.startswith("ConvexMeshCollider")
                 and not ob.name.startswith("TriangleMeshCollider")
             ):
-                if bone_lookup is None:
+                if linked:
+                    prim_obj = format.PrimMesh()
+                    prim_obj.prim_object.sub_type = format.PrimObjectSubtype.Linked
+                elif bone_lookup is None:
                     prim_obj = format.PrimMesh()
                 else:
                     prim_obj = format.PrimMeshWeighted()
                     prim_obj.prim_object.sub_type = format.PrimObjectSubtype.Weighted
+                prim_obj.game = prim_game
                 mesh_backup = ob.data.copy()
                 triangulate_object(ob)
 
@@ -152,8 +166,15 @@ def save_prim(
 
                 if prim_obj.sub_mesh is None:
                     return {"CANCELLED"}
-                if bone_lookup is not None:
-                    prim_obj.build_bone_tables()
+                if bone_lookup is not None and not linked:
+                    try:
+                        prim_obj.build_bone_tables()
+                    except ValueError as error:
+                        BlenderUI.MessageBox(
+                            '"%s": %s' % (ob.name, error), "Exporting error", "ERROR"
+                        )
+                        ob.data = mesh_backup
+                        return {"CANCELLED"}
                 # Set subMesh properties
                 if len(prim_obj.sub_mesh.vertexBuffer.vertices) > 100000:
                     prim_obj.prim_object.properties.setHighResolution()
@@ -202,7 +223,9 @@ def save_prim(
         save_cloth(cloth_meshes)
 
         flags = header_property_flags(collection, prim.header.object_table)
-        if bone_lookup is not None:
+        if linked:
+            flags = (flags & ~HEADER_FLAGS_WEIGHTED) | HEADER_FLAGS_LINKED
+        elif bone_lookup is not None:
             flags |= HEADER_FLAGS_WEIGHTED
         prim.header.property_flags = format.PrimObjectHeaderPropertyFlags(flags)
 
@@ -582,13 +605,13 @@ def save_prim_sub_mesh(
         if len(mesh.uv_layers):
             vertex.uv = [uvs[tex_coord_i, i] for tex_coord_i in range(len(mesh.uv_layers))]
         vertex.color = np.round(colors[i] * 255).astype("uint8").tolist()
-        if vertex_influences is not None:
+        if vertex_influences is not None and not linked:
             format.PrimMeshWeighted.pack_weights(
-                vertex, vertex_influences[blender_idxs[i]]
+                vertex, vertex_influences[blender_idxs[i]], format.max_influences(game)
             )
         prim_mesh.vertexBuffer.vertices[i] = vertex
 
-    if vertex_influences is not None:
+    if vertex_influences is not None and not linked:
         unweighted = sum(1 for influences in vertex_influences if not influences)
         if unweighted:
             print(
@@ -1081,6 +1104,28 @@ def rotations_between(a, b):
     k[:, 1, 0], k[:, 2, 0], k[:, 2, 1] = v[:, 2], -v[:, 1], v[:, 0]
     scale = (1 / (1 + np.clip(c, -0.999999, None)))[:, None, None]
     return np.eye(3)[None] + k + k @ k * scale
+
+
+def is_linked(collection, objects):
+    """A collection exports as a linked prim, whose parts each follow a bone, if it was imported as one"""
+    if collection.prim_collection_properties.is_linked:
+        return True
+    return any(ob.data.prim_properties.prim_subtype == "Linked" for ob in objects)
+
+
+def get_linked_bones(mesh, vertex_influences):
+    """
+    The bone of each vertex of a linked mesh: its strongest vertex group's, else the one it was
+    imported with, else the root
+    """
+    bones = np.zeros(len(mesh.vertices), dtype=np.int32)
+    if LINKED_BONE in mesh.attributes and mesh.attributes[LINKED_BONE].domain == "POINT":
+        bones = read_vertex_attribute(mesh, LINKED_BONE, "value", 1, np.int32).copy()
+    if vertex_influences is not None:
+        for i, influences in enumerate(vertex_influences):
+            if influences:
+                bones[i] = max(influences, key=lambda x: x[1])[0]
+    return bones
 
 
 def is_weighted(collection, objects):
