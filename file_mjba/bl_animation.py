@@ -23,12 +23,29 @@ def read_rig(path):
             mrtr.read(io_binary.BinaryReader(f))
     except (struct.error, IndexError, ValueError, OverflowError) as error:
         raise MjbaError('"%s" is not a supported MRTR (%s)' % (path, error))
-    return Rig(
+    return mrtr
+
+
+def load_rig(path, mjba=None):
+    """
+    The skeleton of a MRTR. A compressed Absolution animation (QSA) is decompressed
+    with it, since that needs the rest pose of the rig.
+    """
+    mrtr = read_rig(path)
+    rig = Rig(
         mrtr.bone_name_map.data,
         mrtr.hierarchy.bone_parents,
         mrtr.quaternions.bone_quaternions,
         mrtr.positions.bone_positions,
     )
+    if mjba is not None and getattr(mjba, "needs_rig", False):
+        if len(rig.names) != mjba.rig_bone_count:
+            raise MjbaError(
+                "The MJBA was made for a rig with %d bones, but the MRTR has %d"
+                % (mjba.rig_bone_count, len(rig.names))
+            )
+        mjba.use_rig(np.array(mrtr.quaternions.bone_quaternions), rig.parents)
+    return rig
 
 
 def find_rig(mjba_path, mjba):
@@ -60,12 +77,12 @@ def find_rig(mjba_path, mjba):
 
     fitting = []
     for path in sorted(candidates.values()):
-        with open(path, "rb") as f:
-            reader = io_binary.BinaryReader(f)
-            reader.seek(16)
-            reader.seek(reader.readUInt64())
-            if reader.readUInt() == mjba.rig_bone_count:
-                fitting.append(path)
+        try:
+            bones = len(read_rig(path).hierarchy.bone_parents)
+        except (MjbaError, OSError):
+            continue
+        if bones == mjba.rig_bone_count:
+            fitting.append(path)
     if len(fitting) == 1:
         return fitting[0]
     raise MjbaError(
@@ -113,7 +130,8 @@ def import_animation(
     """Returns a list of warnings"""
     mjba = Mjba.load(mjba_path)
     mrtr_path = mrtr_path or find_rig(mjba_path, mjba)
-    names, armature_map = map_armature(obj, load_rig(mrtr_path), mjba, keep_lengths)
+    rig = load_rig(mrtr_path, mjba)
+    names, armature_map = map_armature(obj, rig, mjba, keep_lengths)
 
     action = bpy.data.actions.new(os.path.basename(mjba_path).split(".")[0])
     action.use_fake_user = True
@@ -124,7 +142,9 @@ def import_animation(
     for bone in obj.pose.bones:
         bone.matrix_basis = Matrix()
     scene = context.scene
-    scene.render.fps, scene.render.fps_base = mjba.fps, 1.0
+    # Blender's frame rate is fps / fps_base, Absolution's frame rates aren't whole
+    scene.render.fps = max(1, round(mjba.fps))
+    scene.render.fps_base = scene.render.fps / mjba.fps
     scene.frame_start, scene.frame_end = 1, mjba.frame_count
 
     for bone, basis in armature_map.to_armature(decode_local(mjba)).items():
@@ -179,14 +199,18 @@ def export_animation(
 ):
     mjba = Mjba.load(original_path)
     mrtr_path = mrtr_path or find_rig(original_path, mjba)
-    names, armature_map = map_armature(obj, load_rig(mrtr_path), mjba, keep_lengths)
+    rig = load_rig(mrtr_path, mjba)
+    names, armature_map = map_armature(obj, rig, mjba, keep_lengths)
 
     scene = context.scene
     fps = scene.render.fps / scene.render.fps_base
-    if abs(fps - round(fps)) > 1e-3:
-        raise MjbaError("The frame rate has to be a whole number, it is %.3f" % fps)
+    absolution = hasattr(mjba, "source_type")
+    if not absolution:
+        if abs(fps - round(fps)) > 1e-3:
+            raise MjbaError("The frame rate has to be a whole number, it is %.3f" % fps)
+        fps = round(fps)
 
-    pose, matrices = [], []
+    pose, matrices, fov = [], [], []
     current = scene.frame_current
     try:
         for frame in range(scene.frame_start, scene.frame_end + 1):
@@ -216,7 +240,8 @@ def export_animation(
         armature_map,
         pose,
         matrices if root_motion else None,
-        round(fps),
+        fps,
+        fov or None,
     )
     mjba.save(filepath)
     return mjba.frame_count

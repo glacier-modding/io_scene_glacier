@@ -117,6 +117,11 @@ class Mjba:
 
     @classmethod
     def from_bytes(cls, data):
+        """Reads HITMAN 3 MJBAs, and Hitman: Absolution ones (see absolution.py)"""
+        from .absolution import AbsolutionMjba, is_absolution
+
+        if is_absolution(data):
+            return AbsolutionMjba.from_bytes(data)
         try:
             return cls()._read(data)
         except (struct.error, ValueError, IndexError, OverflowError) as error:
@@ -231,10 +236,9 @@ class Mjba:
 
     def set_fps(self, fps):
         self.fps = int(fps)
-        self.curve_header = (
-            self.curve_header[0],
-            self.fps if len(self.curve) else self.curve_header[1],
-        )
+        if len(self.curve):
+            # The data follows the header. A file without a curve can have offset 0.
+            self.curve_header = (16, self.fps)
 
     def save(self, path):
         data = self.to_bytes()
