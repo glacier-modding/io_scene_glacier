@@ -40,7 +40,23 @@ def import_rig(context, filepath):
     obj.data[ORDER] = list(rig.names)
     obj.data[TRAJECTORY] = rig.names[mrtr.trajectory_bone_index]
     obj.data[CHARACTER_ROOT] = rig.names[mrtr.character_root_bone_index]
+    _add_camera(context, obj, rig)
     return obj
+
+
+def _add_camera(context, obj, rig):
+    """A camera rig gets a Blender camera on its camera bone, to look through and to key the field of view"""
+    from types import SimpleNamespace
+
+    from ..file_mjba.bl_animation import attach_camera, camera_bone
+    from ..file_mjba.pose import ArmatureMap
+
+    if camera_bone(obj) is None:
+        return None
+    names, parents, rest = armature_arrays(obj)
+    count = len(rig.names)
+    everything = SimpleNamespace(rig_bone_count=count, bones=list(range(count)), bind=None)
+    return attach_camera(context, obj, ArmatureMap(rig, everything, names, parents, rest, True), names)
 
 
 def export_rig(obj, filepath, original_path="", use_armature_rest=False):
