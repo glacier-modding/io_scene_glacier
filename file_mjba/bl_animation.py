@@ -304,11 +304,28 @@ def import_animation(
             "The rest pose of these bones doesn't fit the rig, they may be rotated "
             "wrong: " + ", ".join(armature_map.poor_matches)
         )
-    return warnings
+    atmd_index = getattr(mjba, "atmd_index", -1)
+    atmd_path = find_dependency(mjba_path, "ATMD") if atmd_index >= 0 else None
+    if atmd_path:
+        from . import bl_events
+
+        try:
+            bl_events.import_events(action, atmd_path, first_frame, mjba.frame_count)
+        except (OSError, ValueError) as error:
+            warnings.append("Couldn't read the events: %s" % error)
+    if face_preview and face is not None and len(face.names):
+        from . import bl_face
+
+        try:
+            bl_face.preview(context, obj)
+        except (MjbaError, OSError) as error:
+            warnings.append("No face preview: %s" % error)
+    return obj, warnings
 
 
 def export_animation(
-    context, obj, filepath, original_path, mrtr_path="", keep_lengths=True, root_motion=True
+    context, obj, filepath, original_path, mrtr_path="", keep_lengths=True,
+    root_motion=True, action_range=False,
 ):
     mjba = Mjba.load(original_path)
     mrtr_path = mrtr_path or find_rig(original_path, mjba)

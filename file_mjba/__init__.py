@@ -85,7 +85,7 @@ class ImportMJBA(Operator, ImportHelper):
                 self.keep_lengths,
                 self.root_motion,
             )
-        except (MjbaError, OSError) as error:
+        except (MjbaError, AtmdError, OSError) as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
         for warning in warnings:
@@ -400,13 +400,16 @@ classes = [
 
 def menu_func_import_mjba(self, context):
     self.layout.operator(ImportMJBA.bl_idname, text="Glacier Animation (.mjba)")
+    self.layout.operator(ImportATMD.bl_idname, text="Glacier Animation Events (.atmd)")
 
 
 def menu_func_export_mjba(self, context):
     self.layout.operator(ExportMJBA.bl_idname, text="Glacier Animation (.mjba)")
+    self.layout.operator(ExportATMD.bl_idname, text="Glacier Animation Events (.atmd)")
 
 
 def register():
+    bl_events.register()
     for cls in classes:
         bpy.utils.register_class(cls)
 
@@ -422,6 +425,7 @@ def unregister():
 
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
+    bl_events.unregister()
 
 
 if __name__ == "__main__":
