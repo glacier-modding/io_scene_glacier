@@ -514,4 +514,11 @@ def export_animation(
         origin,
     )
     mjba.save(filepath)
+    if not original_path:
+        from ..glacier_meta import FLAG_INSTALL_DEPENDENCY, resource_hash, write_meta
+
+        # The game finds the rig through the meta file, as the first reference
+        rig_hash = resource_hash(mrtr_path)
+        if rig_hash:
+            write_meta(filepath, "MJBA", [(rig_hash, FLAG_INSTALL_DEPENDENCY)])
     return mjba.frame_count

@@ -14,6 +14,7 @@ from . import file_aloc
 from . import file_mjba
 from . import file_borg
 from . import file_sequence
+from . import file_mrtr
 
 
 from bpy.props import (
@@ -119,6 +120,7 @@ modules = [
     file_mjba,
     file_borg,
     file_sequence,
+    file_mrtr,
 ]
 
 
