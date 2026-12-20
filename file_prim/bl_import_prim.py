@@ -21,6 +21,7 @@ def load_prim(operator, context, collection, filepath, use_rig, rig_filepath):
     prim.read(br)
     br.close()
 
+    collection.prim_collection_properties.game = prim.header.game
     if prim.header.bone_rig_resource_index == 0xFFFFFFFF:
         collection.prim_collection_properties.bone_rig_resource_index = -1
     else:

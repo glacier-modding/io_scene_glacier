@@ -78,6 +78,13 @@ def resolve_borg(prim_path, rig_path):
     return rig_path if os.path.isfile(rig_path) else ""
 
 
+# The games whose PRIMs and BORGs can be imported and exported, see file_prim/format.py
+GAME_ITEMS = [
+    ("HM3", "HITMAN", "HITMAN 2016, HITMAN 2 and HITMAN 3 (World of Assassination)"),
+    ("KNT", "007 First Light", "007 First Light"),
+]
+
+
 class ImportPRIM(bpy.types.Operator, ImportHelper):
     """Load a PRIM file"""
 
@@ -292,6 +299,10 @@ class ExportPRIM(bpy.types.Operator, ExportHelper):
         layout.label(text="Export options:")
         row = layout.row(align=True)
         row.prop(self, "export_collection")
+        layout.prop(self, "game")
+        if self.game == "COLLECTION" and self.export_collection in bpy.data.collections:
+            game = bpy.data.collections[self.export_collection].prim_collection_properties.game
+            layout.label(text=dict((g[0], g[1]) for g in GAME_ITEMS)[game], icon="INFO")
         layout.label(text="Advanced options:")
         layout.label(text="Hitbox density value:")
         row = layout.row(align=True)
@@ -321,6 +332,13 @@ class ExportPRIM(bpy.types.Operator, ExportHelper):
 
 
 class PrimCollectionProperties(PropertyGroup):
+    game: EnumProperty(
+        name="Game",
+        description="The game the collection's PRIM is for, set on import",
+        items=GAME_ITEMS,
+        default="HM3",
+    )
+
     bone_rig_resource_index: IntProperty(
         name="Bone Rig Resource Index",
         description="",
@@ -490,6 +508,7 @@ class GLACIER_PT_PrimCollectionPropertiesPanel(bpy.types.Panel):
         coll = context.collection
         layout = self.layout
 
+        layout.row(align=True).prop(coll.prim_collection_properties, "game")
         layout.row(align=True).prop(
             coll.prim_collection_properties, "bone_rig_resource_index"
         )

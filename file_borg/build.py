@@ -194,10 +194,9 @@ def build_borg(names, parents, rest, offsets=None, original=None, boxes=None, or
             return remap(i) if 0 <= i < n0 else i
 
         for constraint in original.bone_constraints.bone_constraints:
-            constraint.bone_index = bone(constraint.bone_index)
-            constraint.up_node_parent_idx = bone(constraint.up_node_parent_idx)
-            constraint.target_parent_idx = [bone(i) for i in constraint.target_parent_idx]
+            constraint.remap(bone)
         borg.bone_constraints = original.bone_constraints
+        borg.game = original.game
         borg.pose_bones = original.pose_bones
         borg.pose_bone_indices = [bone(i) for i in original.pose_bone_indices]
         borg.pose_entry_index = original.pose_entry_index

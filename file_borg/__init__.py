@@ -1,7 +1,7 @@
 import os
 
 import bpy
-from bpy.props import BoolProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, StringProperty
 from bpy.types import Operator
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
@@ -59,6 +59,18 @@ class ExportBORG(Operator, ExportHelper):
         default=True,
     )
 
+    game: EnumProperty(
+        name="Game",
+        description="The game to save the bone rig for",
+        items=[
+            ("ARMATURE", "Armature's", "The game of the BORG the armature was imported from"),
+            ("HM3", "HITMAN", "HITMAN 2016, HITMAN 2 and HITMAN 3 (World of Assassination), "
+             "up to 255 bones for weighted meshes"),
+            ("KNT", "007 First Light", "007 First Light, up to 1024 bones for weighted meshes"),
+        ],
+        default="ARMATURE",
+    )
+
     @classmethod
     def poll(cls, context):
         return _armature(context) is not None
@@ -70,6 +82,7 @@ class ExportBORG(Operator, ExportHelper):
         row.prop(self, "start_from_borg")
         if original:
             self.layout.label(text=os.path.basename(original), icon="LINKED")
+        self.layout.prop(self, "game")
 
     def execute(self, context):
         from . import bl_export_borg
@@ -79,7 +92,8 @@ class ExportBORG(Operator, ExportHelper):
         if original and not os.path.isfile(original):
             original = ""
         try:
-            warnings = bl_export_borg.export_borg(obj, self.filepath, original)
+            game = obj.data.get("glacier_game", "HM3") if self.game == "ARMATURE" else self.game
+            warnings = bl_export_borg.export_borg(obj, self.filepath, original, game)
         except (OSError, ValueError) as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}

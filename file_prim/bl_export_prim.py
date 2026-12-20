@@ -59,6 +59,8 @@ def save_prim(
 
     for collection in collections:
         prim = format.RenderPrimitive()
+        prim_game = collection.prim_collection_properties.game if game == "COLLECTION" else game
+        prim.header.game = prim_game
         prim.header.bone_rig_resource_index = (
             collection.prim_collection_properties.bone_rig_resource_index
         )
@@ -142,6 +144,8 @@ def save_prim(
                     hash_list_entries,
                     export_scene,
                     bone_lookup,
+                    prim_game,
+                    linked,
                 )
                 if material_id != -1:
                     prim_obj.prim_object.material_id = material_id
@@ -369,11 +373,14 @@ def save_prim_sub_mesh(
     hash_list_entries,
     export_scene,
     bone_lookup=None,
+    game="HM3",
+    linked=False,
 ):
     """
     Export a blender mesh to a PrimSubMesh
     Returns a PrimSubMesh
     bone_lookup maps vertex group names to BORG bone indices, for weighted meshes
+    game is the game the PRIM is for, which limits the bones of a vertex
     """
     # The armature only poses the mesh, the prim stores it unposed
     armature_modifiers = [

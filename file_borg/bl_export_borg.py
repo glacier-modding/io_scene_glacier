@@ -53,8 +53,8 @@ def mesh_boxes(obj, names, final_globals_of):
     return boxes
 
 
-def export_borg(obj, filepath, original_path=""):
-    """Returns the warnings"""
+def export_borg(obj, filepath, original_path="", game="HM3"):
+    """Saves the bone rig of @p obj for @p game (HM3 or KNT). Returns the warnings"""
     from ..file_mrtr import armature_arrays
     from ..glacier_meta import write_meta
 
@@ -87,6 +87,12 @@ def export_borg(obj, filepath, original_path=""):
         definition = borg.bone_definitions[by_name[names[bone]]]
         definition.center = [float(v) for v in center]
         definition.size = [float(v) for v in size]
+    borg.game = game
+    if game == "HM3" and len(borg.bone_definitions) > 255:
+        warnings.append(
+            "The rig has %d bones, HITMAN's weighted meshes can use the first 255"
+            % len(borg.bone_definitions)
+        )
     with open(filepath, "wb") as f:
         borg.write(io_binary.BinaryReader(f))
     write_meta(filepath, "BORG")

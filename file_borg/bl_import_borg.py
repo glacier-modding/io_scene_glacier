@@ -312,5 +312,6 @@ def load_borg(operator, context, filepath):
     ]
     # The face poses of the BORG blend facial animations (see file_mjba/bl_face.py)
     amt["glacier_borg"] = os.path.abspath(filepath)
+    amt["glacier_game"] = borg.game
     bpy.data.objects.remove(blender_arma)
     return amt

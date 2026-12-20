@@ -13,6 +13,7 @@ The following games are supported by this addon:
  * Hitman 2016
  * Hitman 2
  * Hitman 3
+ * 007 First Light (`.prim` and `.borg` only)
 
 The addon supports the following formats:
 

@@ -1,6 +1,39 @@
+import copy
 import enum
 import io
+import struct
 import sys
+
+# The games whose PRIMs this module reads and writes: HM3 is HITMAN 2016, 2 and 3 (World of
+# Assassination), KNT is 007 First Light. First Light's PRIMs are HITMAN 3's with these changes:
+# - the header has an offset (0xFFFFFFFF for none) before the object count
+# - an object is one record, its mesh and sub mesh share one PrimObject (whose LOD mask and
+#   properties bytes are swapped), the sub mesh's counts and offsets follow it, then the scales,
+#   then the cloth id, a byte, the number of UV channels and a byte
+# - weighted (and linked) records have 32 more bytes
+# - a weighted vertex has up to four bones out of 1024: the first three are 10 bit indices in a
+#   block of 8 bytes per vertex after the other vertex data (with the four weights), the fourth
+#   is the w of its position. In place of HITMAN 3's weights the vertex has 8 bytes this module
+#   keeps but doesn't know (EMPTY_KNT_VERTEX_DATA for new vertices). The fourth bone is only
+#   used by meshes with an extra block this module also keeps but doesn't know, so new meshes
+#   get three bones per vertex
+# - the bone info maps 1024 bones, with 16 bit entries
+GAMES = ("HM3", "KNT")
+KNT_MAX_BONES = 1024
+HM3_MAX_BONES = 255
+# What the game has for the unknown vertex data of vertices that follow one bone
+EMPTY_KNT_VERTEX_DATA = bytes([129, 1, 1, 32, 40, 24, 250, 14])
+
+
+def max_influences(game, has_knt_block=False):
+    """How many bones a weighted vertex can have"""
+    if game == "KNT":
+        return 4 if has_knt_block else 3
+    return 6
+
+
+def max_bones(game):
+    return KNT_MAX_BONES if game == "KNT" else HM3_MAX_BONES
 
 
 def write_shared(br, kind, write):
@@ -273,8 +306,119 @@ class PrimMesh:
         self.sub_mesh = PrimSubMesh()
         self.preferred_tex_scale_bias = None
         self.preferred_bounds = None
+        self.game = "HM3"
+        # First Light: the two bytes of the record this module doesn't know
+        self.knt_record = (0, 0)
+        # First Light: data some meshes have that this module doesn't know, kept as it is
+        self.knt_side_data = None
+
+    KNT_RECORD_SIZE = 128
+    KNT_EXTRA_SIZE = 32
+
+    def read_knt(self, br, flags):
+        """Reads the record of an object of a First Light PRIM, and its mesh"""
+        start = br.tell()
+        self.game = self.read_game = "KNT"
+        self.prim_object.read(br, "KNT")
+        (num_vertices, vertices_offset, num_indices, num_additional_indices, indices_offset,
+         collision_offset, cloth_offset, unknown) = [br.readUInt() for _ in range(8)]
+        self.pos_scale = br.readFloatVec(4)
+        self.pos_bias = br.readFloatVec(4)
+        self.tex_scale_bias = br.readFloatVec(4)
+        cloth_id, byte1, num_uvchannels, byte3 = br.readUByteVec(4)
+        self.cloth_id = PrimMeshClothId(cloth_id)
+        self.knt_record = (byte1, byte3)
+        self.knt_side_data = None
+        if unknown != 0xFFFFFFFF:
+            self.knt_side_data = KntSideData()
+            self.knt_side_data.read(br, unknown)
+            br.seek(start + 76)
+        self.read_bounds = (
+            list(self.prim_object.min),
+            list(self.prim_object.max),
+            list(self.pos_scale),
+            list(self.pos_bias),
+            list(self.tex_scale_bias),
+        )
+        self.read_knt_extra(br)
+        self.sub_mesh.read_knt(
+            br, self, flags, num_vertices, vertices_offset, num_indices,
+            num_additional_indices, indices_offset, collision_offset, cloth_offset,
+            num_uvchannels,
+        )
+        br.seek(start + self.KNT_RECORD_SIZE)
+
+    def read_knt_extra(self, br):
+        """
+        The 32 bytes a weighted or linked record has after the others. A linked mesh's point
+        to 32 bytes with the bone it is linked to and its number of indices, kept as they are
+        """
+        if self.prim_object.sub_type == PrimObjectSubtype.Linked:
+            record = br.tell() - self.KNT_RECORD_SIZE
+            extra = br.file.read(self.KNT_EXTRA_SIZE)
+            old = br.tell()
+            block_offset = struct.unpack_from("<I", extra, 4)[0]
+            # the bone table of the mesh (LinkedBoneInfo), which starts with its size
+            br.seek(block_offset)
+            size = (br.readUShort() + 15) & ~15
+            br.seek(block_offset)
+            self.knt_linked = (extra, br.file.read(size))
+            br.seek(old)
+
+    def write_knt_record(self, br, offsets):
+        """
+        Writes the record of a First Light object. @p offsets has the sub mesh's
+        (vertices, indices, collision, cloth) offsets
+        """
+        vertices_offset, indices_offset, collision_offset, cloth_offset = offsets
+        side_data_offset = 0xFFFFFFFF
+        if self.knt_side_data is not None:
+            side_data_offset = self.knt_side_data.write(br)
+        header_offset = br.tell()
+        self.prim_object.write(br, "KNT")
+        sub_mesh = self.sub_mesh
+        num_vertices = len(sub_mesh.vertexBuffer.vertices)
+        br.writeUInt(num_vertices)
+        br.writeUInt(vertices_offset)
+        br.writeUInt(len(sub_mesh.indices) - sub_mesh.num_additional_indices)
+        br.writeUInt(sub_mesh.num_additional_indices)
+        br.writeUInt(indices_offset)
+        br.writeUInt(collision_offset)
+        br.writeUInt(cloth_offset)
+        br.writeUInt(side_data_offset)
+        br.writeFloatVec(self.pos_scale)
+        br.writeFloatVec(self.pos_bias)
+        br.writeFloatVec(self.tex_scale_bias)
+        br.writeUByte(self.cloth_id.bitfield & 0xFF)
+        br.writeUByte(self.knt_record[0])
+        br.writeUByte(sub_mesh.num_uv_channels())
+        br.writeUByte(self.knt_record[1])
+        return header_offset
+
+    def write_knt(self, br, flags):
+        self.update()
+        linked = getattr(self, "knt_linked", None)
+        if self.prim_object.sub_type == PrimObjectSubtype.Linked and linked is None:
+            # First Light has the same bone table and collision as HITMAN
+            if getattr(self, "linked_info", None) is None or not isinstance(
+                self.sub_mesh.collision, LinkedCollision
+            ):
+                self.build_linked_tables()
+            self.sub_mesh.knt_linked_collision = None
+            out = io.BytesIO()
+            self.linked_info.write(type(br)(out))
+            linked = (bytes(32), out.getvalue())
+        offsets = self.sub_mesh.write_knt(br, self, flags)
+        if self.prim_object.sub_type == PrimObjectSubtype.Linked and linked is not None:
+            extra, block = linked
+            block_offset = write_shared(br, "linked bones", lambda b: b.writeHex(block))
+            header_offset = self.write_knt_record(br, offsets)
+            br.writeHex(extra[:4] + struct.pack("<I", block_offset) + extra[8:])
+            return header_offset
+        return self.write_knt_record(br, offsets)
 
     def read(self, br, flags):
+        self.game = self.read_game = "HM3"
         self.prim_object.read(br)
 
         # this will point to a table of submeshes, this is not really usefull since this table will always contain a
@@ -336,6 +480,8 @@ class PrimMesh:
             self.prim_object.min, self.prim_object.max = list(stored[0]), list(stored[1])
             self.pos_scale, self.pos_bias = list(stored[2]), list(stored[3])
             self.tex_scale_bias = list(stored[4])
+            if getattr(self, "read_game", self.game) != self.game:
+                self.update_w_scale_bias()
             return
 
         # set bounding box
@@ -379,6 +525,59 @@ class PrimMesh:
         self.pos_bias[1] = (bb_max[1] + bb_min[1]) * 0.5
         self.pos_bias[2] = (bb_max[2] + bb_min[2]) * 0.5
         self.pos_bias[3] = 0.5
+        self.update_w_scale_bias()
+
+    def bone_in_w(self):
+        """
+        Linked vertices keep the index of their bone in the w of their position, and so do
+        First Light's weighted vertices
+        """
+        if self.prim_object.sub_type == PrimObjectSubtype.Linked:
+            return True
+        return self.game == "KNT" and self.prim_object.sub_type == PrimObjectSubtype.Weighted
+
+    def is_hm3_linked(self):
+        return self.game == "HM3" and self.prim_object.sub_type == PrimObjectSubtype.Linked
+
+    def vertex_bones(self):
+        """The bone of each vertex of a linked mesh"""
+        return [int(round(v.position[3])) for v in self.sub_mesh.vertexBuffer.vertices]
+
+    def build_linked_tables(self):
+        """
+        Puts the triangles of a linked mesh in the order of their bones, the way the game has
+        them, and builds the bone table and the collision of each bone from them
+        """
+        bones = self.vertex_bones()
+        indices = self.sub_mesh.indices
+        triangles = [indices[i : i + 3] for i in range(0, len(indices) - 2, 3)]
+        for t in triangles:
+            if len({bones[v] for v in t}) != 1:
+                raise ValueError(
+                    "A triangle of a linked mesh has vertices of different bones, "
+                    "each part of a linked mesh must follow one bone"
+                )
+        triangles.sort(key=lambda t: bones[t[0]])
+        self.sub_mesh.indices = [i for t in triangles for i in t]
+        counts = {}
+        for t in triangles:
+            counts[bones[t[0]]] = counts.get(bones[t[0]], 0) + 1
+        self.linked_info = LinkedBoneInfo()
+        self.linked_info.bones = [(bone, 3 * n) for bone, n in sorted(counts.items())]
+        positions = [v.position[:3] for v in self.sub_mesh.vertexBuffer.vertices]
+        self.sub_mesh.collision = LinkedCollision.build(
+            positions, triangles, [bones[t[0]] for t in triangles], self.prim_object.min, self.prim_object.max
+        )
+
+    def update_w_scale_bias(self):
+        if self.prim_object.properties.isHighResolution():
+            return
+        if self.bone_in_w():
+            # stored as it is
+            self.pos_scale[3], self.pos_bias[3] = float(0x7FFF), 0.0
+        else:
+            # w is 1, stored as 0x7FFF
+            self.pos_scale[3], self.pos_bias[3] = 0.5, 0.5
 
     def update_tex_scale_bias(self):
         bb_uv = self.sub_mesh.calc_UVbb()
@@ -441,18 +640,21 @@ class PrimMeshWeighted(PrimMesh):
         self.copy_bones = 0
         self.bone_indices = BoneIndices()
         self.bone_info = BoneInfo()
+        # First Light: a block this module doesn't know, which meshes whose vertices have a
+        # fourth bone have (bytes, or None)
+        self.knt_block = None
 
     MAX_INFLUENCES = 6
 
     @staticmethod
-    def pack_weights(vertex, influences):
+    def pack_weights(vertex, influences, limit=MAX_INFLUENCES):
         """
-        Stores up to 6 (bone index, weight) influences on a vertex the way the game does:
-        heaviest first, as bytes that add up to 255, unused slots zeroed
+        Stores up to @p limit (6 at most) (bone index, weight) influences on a vertex the way
+        the game does: heaviest first, as bytes that add up to 255, unused slots zeroed
         """
         influences = sorted(
             ((b, w) for b, w in influences if w > 0), key=lambda x: -x[1]
-        )[: PrimMeshWeighted.MAX_INFLUENCES]
+        )[:limit]
         if not influences:
             influences = [(0, 1.0)]
         total = sum(w for _, w in influences)
@@ -479,6 +681,7 @@ class PrimMeshWeighted(PrimMesh):
         Builds the bone info and bone indices from the vertex weights, the way the game does:
         every triangle is listed under the main bone (first slot) of each of its vertices
         """
+        limit = max_bones(self.game)
         vertices = self.sub_mesh.vertexBuffer.vertices
         main_bone = [v.joint[0][0] for v in vertices]
         indices = self.sub_mesh.indices
@@ -490,22 +693,72 @@ class PrimMeshWeighted(PrimMesh):
             for b in sorted({main_bone[v] for v in t}):
                 lists[b].extend(t)
 
-        self.bone_info = BoneInfo()
+        self.bone_info = BoneInfo(self.game)
         data = [0, 0]  # total count, as a uint
         for local, bone in enumerate(bones):
-            if bone > 254:
-                raise ValueError("Bone index %d is too high for a weighted mesh" % bone)
+            if bone >= limit:
+                raise ValueError(
+                    "Bone index %d is too high for a weighted mesh of %s, which can have %d bones"
+                    % (bone, "007 First Light" if self.game == "KNT" else "HITMAN", limit)
+                )
             self.bone_info.bone_remap[bone] = local
-            data.append(len(lists[bone]) + 1)
+            # the accel entry has the real count, this u16 one wraps on huge meshes
+            data.append((len(lists[bone]) + 1) & 0xFFFF)
             entry = BoneAccel()
             entry.offset = len(data)
             entry.num_indices = len(lists[bone])
             self.bone_info.accel_entries.append(entry)
             data.extend(lists[bone])
         data[0], data[1] = len(data) & 0xFFFF, len(data) >> 16
-        self.bone_info.total_size = 4 + 256 + 8 * len(bones)
+        self.bone_info.total_size = 4 + self.bone_info.remap_size() + 8 * len(bones)
         self.bone_indices = BoneIndices()
         self.bone_indices.bone_indices = data
+
+    def read_knt_extra(self, br):
+        bone_indices_offset = br.readUInt()
+        bone_info_offset = br.readUInt()
+        block_size = br.readUInt()
+        block_offset = br.readUInt()
+        self.knt_skin_offset = br.readUInt()
+        br.file.read(12)
+        old = br.tell()
+        br.seek(bone_indices_offset)
+        self.bone_indices.read(br)
+        br.seek(bone_info_offset)
+        self.bone_info = BoneInfo("KNT")
+        self.bone_info.read(br)
+        self.knt_block = None
+        if block_size:
+            br.seek(block_offset)
+            self.knt_block = br.file.read(block_size)
+        br.seek(old)
+
+    def write_knt(self, br, flags):
+        self.update()
+        offsets = self.sub_mesh.write_knt(br, self, flags)
+        bone_info_offset = write_shared(br, "bone info", self.bone_info.write)
+        bone_indices_offset = write_shared(br, "bone indices", self.bone_indices.write)
+        block_offset = 0
+        if self.knt_block:
+            def write_block(b):
+                b.writeHex(self.knt_block)
+                b.align(16)
+
+            block_offset = write_shared(br, "knt block", write_block)
+
+        def write_skin(b):
+            self.sub_mesh.vertexBuffer.write_knt_skin(b)
+            b.align(16)
+
+        skin_offset = write_shared(br, "skin", write_skin)
+        header_offset = self.write_knt_record(br, offsets)
+        br.writeUInt(bone_indices_offset)
+        br.writeUInt(bone_info_offset)
+        br.writeUInt(len(self.knt_block) if self.knt_block else 0)
+        br.writeUInt(block_offset)
+        br.writeUInt(skin_offset)
+        br.writeHex(bytes(12))
+        return header_offset
 
     def read(self, br, flags):
         super().read(br, flags)
@@ -525,6 +778,8 @@ class PrimMeshWeighted(PrimMesh):
         self.bone_info.read(br)
 
     def write(self, br, flags):
+        if self.game == "KNT":
+            return self.write_knt(br, flags)
         self.update()
         sub_mesh_offset = self.sub_mesh.write(br, self, flags)
 
@@ -552,6 +807,16 @@ class PrimMeshWeighted(PrimMesh):
         return header_offset
 
 
+def has_vertex_colors(mesh_flags, sub_mesh_flags, flags, game):
+    """Whether the vertices have a colour stream. Meshes that use color1 have none, except
+    weighted meshes, and in First Light meshes that also have bit 0x80 set"""
+    if flags.isWeightedObject():
+        return True
+    if game == "KNT" and (mesh_flags.bitfield | sub_mesh_flags.bitfield) & 0x80:
+        return True
+    return not mesh_flags.useColor1() and not sub_mesh_flags.useColor1()
+
+
 class VertexBuffer:
     """A helper class used to store and manage the vertices found inside a PrimSubMesh"""
 
@@ -567,11 +832,23 @@ class VertexBuffer:
         sub_mesh_color1: [],
         sub_mesh_flags: PrimObjectPropertyFlags,
         flags: PrimObjectHeaderPropertyFlags,
+        game="HM3",
     ):
         self.vertices = [Vertex() for _ in range(num_vertices)]
+        knt_weighted = game == "KNT" and flags.isWeightedObject()
 
         for vertex in self.vertices:
-            if mesh.prim_object.properties.isHighResolution():
+            if knt_weighted and not mesh.prim_object.properties.isHighResolution():
+                x, y, z, w = (br.readShort() for _ in range(4))
+                vertex.position = [
+                    x * mesh.pos_scale[0] / 0x7FFF + mesh.pos_bias[0],
+                    y * mesh.pos_scale[1] / 0x7FFF + mesh.pos_bias[1],
+                    z * mesh.pos_scale[2] / 0x7FFF + mesh.pos_bias[2],
+                    1,
+                ]
+                # the fourth bone, its weight is in the skin block
+                vertex.joint[0][3] = w
+            elif mesh.prim_object.properties.isHighResolution():
                 vertex.position[0] = (
                     br.readFloat() * mesh.pos_scale[0]
                 ) + mesh.pos_bias[0]
@@ -587,7 +864,10 @@ class VertexBuffer:
                     4, mesh.pos_scale, mesh.pos_bias
                 )
 
-        if flags.isWeightedObject():
+        if knt_weighted:
+            for vertex in self.vertices:
+                vertex.knt_data = br.file.read(8)
+        elif flags.isWeightedObject():
             for vertex in self.vertices:
                 vertex.weight[0][0] = br.readUByte() / 255
                 vertex.weight[0][1] = br.readUByte() / 255
@@ -619,16 +899,44 @@ class VertexBuffer:
                     2, mesh.tex_scale_bias[0:2], mesh.tex_scale_bias[2:4]
                 )
 
-        if not mesh.prim_object.properties.useColor1() or flags.isWeightedObject():
-            if not sub_mesh_flags.useColor1() or flags.isWeightedObject():
-                for vertex in self.vertices:
-                    vertex.color = br.readUByteVec(4)
-            else:
-                for vertex in self.vertices:
-                    vertex.color[0] = sub_mesh_color1[0]
-                    vertex.color[1] = sub_mesh_color1[1]
-                    vertex.color[2] = sub_mesh_color1[2]
-                    vertex.color[3] = sub_mesh_color1[3]
+        if has_vertex_colors(mesh.prim_object.properties, sub_mesh_flags, flags, game):
+            for vertex in self.vertices:
+                vertex.color = br.readUByteVec(4)
+        elif not mesh.prim_object.properties.useColor1():
+            for vertex in self.vertices:
+                vertex.color[0] = sub_mesh_color1[0]
+                vertex.color[1] = sub_mesh_color1[1]
+                vertex.color[2] = sub_mesh_color1[2]
+                vertex.color[3] = sub_mesh_color1[3]
+
+    def read_knt_skin(self, br):
+        """
+        The bones of First Light's weighted vertices: four weight bytes, and three 10 bit
+        bone indices (the fourth is in the position)
+        """
+        for vertex in self.vertices:
+            weights = br.readUByteVec(4)
+            packed = br.readUInt()
+            vertex.weight = [[w / 255 for w in weights], [0, 0, 0, 0]]
+            # the game keeps the fourth bone of vertices that don't use it
+            fourth = vertex.joint[0][3]
+            vertex.joint = [
+                [packed & 0x3FF, (packed >> 10) & 0x3FF, (packed >> 20) & 0x3FF, fourth],
+                [0, 0, 0, 0],
+            ]
+            vertex.knt_skin_bits = packed >> 30
+
+    def write_knt_skin(self, br):
+        for vertex in self.vertices:
+            for w in vertex.weight[0]:
+                br.writeUByte(br.IOI_round(w))
+            j = vertex.joint[0]
+            for bone in j[:3]:
+                if bone >= KNT_MAX_BONES:
+                    raise ValueError("Bone index %d is too high for 007 First Light" % bone)
+            br.writeUInt(
+                j[0] | (j[1] << 10) | (j[2] << 20) | (getattr(vertex, "knt_skin_bits", 0) << 30)
+            )
 
     def write(
         self,
@@ -636,14 +944,22 @@ class VertexBuffer:
         mesh,
         sub_mesh_flags: PrimObjectPropertyFlags,
         flags: PrimObjectHeaderPropertyFlags,
+        game="HM3",
     ):
         if len(self.vertices) > 0:
             num_uvchannels = len(self.vertices[0].uv)
         else:
             num_uvchannels = 0
+        knt_weighted = game == "KNT" and flags.isWeightedObject()
         # positions
         for vertex in self.vertices:
-            if mesh.prim_object.properties.isHighResolution():
+            if knt_weighted and not mesh.prim_object.properties.isHighResolution():
+                # w is the fourth bone
+                br.writeShortQuantizedVecScaledBiased(
+                    vertex.position[:3], mesh.pos_scale, mesh.pos_bias
+                )
+                br.writeShort(vertex.joint[0][3])
+            elif mesh.prim_object.properties.isHighResolution():
                 br.writeFloat(
                     (vertex.position[0] - mesh.pos_bias[0]) / mesh.pos_scale[0]
                 )
@@ -659,7 +975,10 @@ class VertexBuffer:
                 )
 
         # joints and weights
-        if flags.isWeightedObject():
+        if knt_weighted:
+            for vertex in self.vertices:
+                br.writeHex(getattr(vertex, "knt_data", EMPTY_KNT_VERTEX_DATA))
+        elif flags.isWeightedObject():
             for vertex in self.vertices:
                 br.writeUByte(br.IOI_round(vertex.weight[0][0]))
                 br.writeUByte(br.IOI_round(vertex.weight[0][1]))
@@ -687,10 +1006,9 @@ class VertexBuffer:
                 )
 
         # color
-        if not mesh.prim_object.properties.useColor1() or flags.isWeightedObject():
-            if not sub_mesh_flags.useColor1() or flags.isWeightedObject():
-                for vertex in self.vertices:
-                    br.writeUByteVec(vertex.color)
+        if has_vertex_colors(mesh.prim_object.properties, sub_mesh_flags, flags, game):
+            for vertex in self.vertices:
+                br.writeUByteVec(vertex.color)
 
 
 class PrimSubMesh:
@@ -707,6 +1025,104 @@ class PrimSubMesh:
         self.indices = [0] * 0
         self.collision = BoxColi()
         self.cloth = -1
+        self.num_additional_indices = 0
+
+    def num_uv_channels(self):
+        if len(self.vertexBuffer.vertices) > 0:
+            return len(self.vertexBuffer.vertices[0].uv)
+        return 0
+
+    def read_knt(self, br, mesh, flags, num_vertices, vertices_offset, num_indices,
+                 num_additional_indices, indices_offset, collision_offset, cloth_offset,
+                 num_uvchannels):
+        """Reads the mesh of a First Light object, whose record @p mesh has read"""
+        # The record has one PrimObject for the mesh and its sub mesh
+        self.prim_object = copy.copy(mesh.prim_object)
+        self.prim_object.prims = Prims(0)
+        self.num_uvchannels = num_uvchannels
+        self.num_vertices = num_vertices
+        self.num_additional_indices = num_additional_indices
+        self.read_bounds = (list(self.prim_object.min), list(self.prim_object.max))
+        br.seek(vertices_offset)
+        self.vertexBuffer.read(
+            br, num_vertices, num_uvchannels, mesh, self.prim_object.color1,
+            self.prim_object.properties, flags, "KNT",
+        )
+        if mesh.prim_object.sub_type == PrimObjectSubtype.Weighted:
+            br.seek(mesh.knt_skin_offset)
+            self.vertexBuffer.read_knt_skin(br)
+        br.seek(indices_offset)
+        self.indices = [br.readUShort() for _ in range(num_indices + num_additional_indices)]
+        br.seek(collision_offset)
+        if mesh.prim_object.sub_type == PrimObjectSubtype.Linked:
+            # First Light's linked meshes have a collision block of their own, kept as it is
+            size = br.readUShort()
+            br.seek(collision_offset)
+            self.knt_linked_collision = br.file.read(size)
+        else:
+            self.collision.read(br)
+        if cloth_offset != 0:
+            br.seek(cloth_offset)
+            self.cloth = ClothData()
+            self.cloth.read(br, mesh, self)
+        else:
+            self.cloth = -1
+
+    def write_knt(self, br, mesh, flags):
+        """Writes the blocks of a First Light object. Returns their offsets for its record"""
+        game = "KNT"
+
+        def write_indices(b):
+            for index in self.indices:
+                b.writeUShort(index)
+            b.align(16)
+
+        def write_vertices(b):
+            self.vertexBuffer.write(b, mesh, self.prim_object.properties, flags, game)
+            b.align(16)
+
+        def write_cloth(b):
+            self.cloth.write(b, mesh)
+            b.align(16)
+
+        def write_collision(b):
+            linked_collision = getattr(self, "knt_linked_collision", None)
+            if linked_collision is not None and mesh.prim_object.sub_type == PrimObjectSubtype.Linked:
+                b.writeHex(linked_collision)
+            else:
+                self.collision.write(b)
+            b.align(16)
+
+        # The record keeps the mesh's PrimObject, with the properties of both and what
+        # HITMAN keeps in the sub mesh's: the variant, and the colour of meshes that have one
+        mesh.prim_object.properties = PrimObjectPropertyFlags(
+            mesh.prim_object.properties.bitfield | self.prim_object.properties.bitfield
+        )
+        mesh.prim_object.variant_id = self.prim_object.variant_id
+        if self.prim_object.properties.useColor1():
+            mesh.prim_object.color1 = list(self.prim_object.color1)
+        self.prim_object.properties = mesh.prim_object.properties
+        # In the game's order: linked meshes have their collision first, weighted meshes
+        # their cloth before their collision, standard meshes after
+        sub_type = mesh.prim_object.sub_type
+        cloth_offset = 0
+
+        def cloth():
+            if self.cloth != -1:
+                return write_shared(br, "cloth", write_cloth)
+            return 0
+
+        if sub_type == PrimObjectSubtype.Linked:
+            coll_offset = write_shared(br, "collision", write_collision)
+        index_offset = write_shared(br, "indices", write_indices)
+        vert_offset = write_shared(br, "vertices", write_vertices)
+        if sub_type == PrimObjectSubtype.Weighted:
+            cloth_offset = cloth()
+        if sub_type != PrimObjectSubtype.Linked:
+            coll_offset = write_shared(br, "collision", write_collision)
+        if sub_type != PrimObjectSubtype.Weighted:
+            cloth_offset = cloth()
+        return vert_offset, index_offset, coll_offset, cloth_offset
 
     def read(self, br, mesh: PrimMesh, flags: PrimObjectHeaderPropertyFlags):
         self.prim_object.read(br)
@@ -720,6 +1136,7 @@ class PrimSubMesh:
         cloth_offset = br.readUInt()
         self.num_uvchannels = num_uvchannels = br.readUInt()
         self.num_vertices = num_vertices
+        self.num_additional_indices = num_additional_indices
         self.read_bounds = (list(self.prim_object.min), list(self.prim_object.max))
 
         # detour for vertices
@@ -864,11 +1281,15 @@ class PrimObject:
         self.min = [0] * 3
         self.max = [0] * 3
 
-    def read(self, br):
+    def read(self, br, game="HM3"):
         self.prims.read(br)
         self.sub_type = PrimObjectSubtype(br.readUByte())
-        self.properties = PrimObjectPropertyFlags(br.readUByte())
-        self.lodmask = br.readUByte()
+        if game == "KNT":
+            self.lodmask = br.readUByte()
+            self.properties = PrimObjectPropertyFlags(br.readUByte())
+        else:
+            self.properties = PrimObjectPropertyFlags(br.readUByte())
+            self.lodmask = br.readUByte()
         self.variant_id = br.readUByte()
         self.zbias = br.readUByte()  # draws mesh in front of others
         self.zoffset = (
@@ -883,11 +1304,15 @@ class PrimObject:
         self.min = br.readFloatVec(3)
         self.max = br.readFloatVec(3)
 
-    def write(self, br):
+    def write(self, br, game="HM3"):
         self.prims.write(br)
         br.writeUByte(self.sub_type)
-        self.properties.write(br)
-        br.writeUByte(self.lodmask)
+        if game == "KNT":
+            br.writeUByte(self.lodmask)
+            self.properties.write(br)
+        else:
+            self.properties.write(br)
+            br.writeUByte(self.lodmask)
         br.writeUByte(self.variant_id)
         br.writeUByte(self.zbias)
         br.writeUByte(self.zoffset)
@@ -914,19 +1339,34 @@ class BoneAccel:
 
 
 class BoneInfo:
-    def __init__(self):
+    """
+    Which bones the triangles are listed under (accel entries). HITMAN maps 255 bones with
+    bytes (0xFF for none), First Light 1024 with 16 bit entries (0xFFFF for none)
+    """
+
+    def __init__(self, game="HM3"):
+        self.game = game
         self.total_size = 0
-        self.bone_remap = [0xFF] * 255
+        if game == "KNT":
+            self.bone_remap = [0xFFFF] * KNT_MAX_BONES
+        else:
+            self.bone_remap = [0xFF] * 255
         self.pad = 0
         self.accel_entries = []
+
+    def remap_size(self):
+        return 2 * KNT_MAX_BONES if self.game == "KNT" else 256
 
     def read(self, br):
         self.total_size = br.readUShort()
         num_accel_entries = br.readUShort()
-        self.bone_remap = [0] * 255
-        for i in range(255):
-            self.bone_remap[i] = br.readUByte()
-        self.pad = br.readUByte()
+        if self.game == "KNT":
+            self.bone_remap = [br.readUShort() for _ in range(KNT_MAX_BONES)]
+        else:
+            self.bone_remap = [0] * 255
+            for i in range(255):
+                self.bone_remap[i] = br.readUByte()
+            self.pad = br.readUByte()
 
         self.accel_entries = [BoneAccel() for _ in range(num_accel_entries)]
         for accel_entry in self.accel_entries:
@@ -935,9 +1375,13 @@ class BoneInfo:
     def write(self, br):
         br.writeUShort(self.total_size)
         br.writeUShort(len(self.accel_entries))
-        for i in range(255):
-            br.writeUByte(self.bone_remap[i])
-        br.writeUByte(self.pad)
+        if self.game == "KNT":
+            for entry in self.bone_remap:
+                br.writeUShort(entry)
+        else:
+            for i in range(255):
+                br.writeUByte(self.bone_remap[i])
+            br.writeUByte(self.pad)
 
         for entry in self.accel_entries:
             entry.write(br)
@@ -978,6 +1422,9 @@ class ClothData:
     def read(self, br, mesh: PrimMesh, sub_mesh: PrimSubMesh):
         if mesh.cloth_id.isSmoll():
             self.size = br.readUInt()
+            if mesh.game == "KNT":
+                # First Light's size counts itself
+                self.size -= 4
         else:
             self.size = 0x14 * sub_mesh.num_vertices
         self.cloth_data = [0] * self.size
@@ -986,7 +1433,7 @@ class ClothData:
 
     def write(self, br, mesh):
         if mesh.cloth_id.isSmoll():
-            br.writeUInt(len(self.cloth_data))
+            br.writeUInt(len(self.cloth_data) + (4 if mesh.game == "KNT" else 0))
         for b in self.cloth_data:
             br.writeUByte(b)
 
@@ -1026,6 +1473,74 @@ class Prims:
         self.prim_header.write(br)
 
 
+def object_table_fits(count, offset, header_offset):
+    """Whether a table of @p count object offsets at @p offset fits before the header"""
+    return 0 <= count < 0x10000 and offset % 4 == 0 and 16 <= offset and \
+        offset + 4 * count <= header_offset
+
+
+class KntSideData:
+    """
+    Data some First Light meshes have that this module doesn't know: a record of 48 bytes
+    with four offsets (and counts) into the data before it, kept as it is
+    """
+
+    OFFSETS = (0, 2, 4, 6)
+
+    def __init__(self):
+        self.record = b""
+        self.data = b""
+
+    def read(self, br, offset):
+        br.seek(offset)
+        self.record = br.file.read(48)
+        start = struct.unpack_from("<I", self.record)[0]
+        br.seek(start)
+        self.data = br.file.read(offset - start)
+
+    def write(self, br):
+        br.align(16)
+        start = br.tell()
+        br.writeHex(self.data)
+        values = list(struct.unpack("<12I", self.record))
+        shift = start - values[0]
+        for i in self.OFFSETS:
+            values[i] += shift
+        offset = br.tell()
+        br.writeHex(struct.pack("<12I", *values))
+        return offset
+
+
+# First Light's header flag of PRIMs that have a volume (see KntVolume)
+KNT_HEADER_FLAG_VOLUME = 0x10
+
+
+class KntVolume:
+    """
+    A grid of bytes some First Light PRIMs have, with its size and a few numbers, kept as it
+    is. Their header has the flag KNT_HEADER_FLAG_VOLUME
+    """
+
+    def __init__(self):
+        self.record = b""
+        self.grid = b""
+
+    def read(self, br, offset, end):
+        br.seek(offset)
+        self.record = br.file.read(end - offset)
+        grid_offset, x, y, z = struct.unpack_from("<4I", self.record)
+        br.seek(grid_offset)
+        self.grid = br.file.read(x * y * z)
+
+    def write(self, br):
+        grid_offset = br.tell()
+        br.writeHex(self.grid)
+        br.align(16)
+        offset = br.tell()
+        br.writeHex(struct.pack("<I", grid_offset) + self.record[4:])
+        return offset
+
+
 class PrimObjectHeader:
     """Global RenderPrimitive header. used by all objects defined"""
 
@@ -1036,16 +1551,36 @@ class PrimObjectHeader:
         self.min = [sys.float_info.max] * 3
         self.max = [-sys.float_info.max] * 3
         self.object_table = []
+        # The game the PRIM is for, see GAMES
+        self.game = "HM3"
+        self.knt_volume = None
 
     def read(self, br):
+        header_offset = br.tell()
         self.prims.read(br)
         self.property_flags = PrimObjectHeaderPropertyFlags(br.readUInt())
         self.bone_rig_resource_index = br.readUInt()
-        num_objects = br.readUInt()
-        object_table_offset = br.readUInt()
+        fields = [br.readUInt() for _ in range(3)]
+        # First Light's header has an offset before the object count. The object table is
+        # before the header, so only one of the two readings fits
+        self.game = "HM3"
+        if not object_table_fits(fields[0], fields[1], header_offset) and \
+                object_table_fits(fields[1], fields[2], header_offset):
+            self.game = "KNT"
+        self.read_game = self.game
+        if self.game == "KNT":
+            volume_offset, num_objects, object_table_offset = fields
+        else:
+            num_objects, object_table_offset = fields[:2]
+            br.seek(br.tell() - 4)
 
         self.min = br.readFloatVec(3)
         self.max = br.readFloatVec(3)
+
+        self.knt_volume = None
+        if self.game == "KNT" and volume_offset != 0xFFFFFFFF:
+            self.knt_volume = KntVolume()
+            self.knt_volume.read(br, volume_offset, object_table_offset)
 
         br.seek(object_table_offset)
         object_table_offsets = [-1] * num_objects
@@ -1055,7 +1590,14 @@ class PrimObjectHeader:
         self.object_table = [-1] * num_objects
         for obj in range(num_objects):
             br.seek(object_table_offsets[obj])
-            if self.property_flags.isWeightedObject():
+            if self.game == "KNT":
+                if br.file.read(5)[4] == PrimObjectSubtype.Weighted:
+                    self.object_table[obj] = PrimMeshWeighted()
+                else:
+                    self.object_table[obj] = PrimMesh()
+                br.seek(object_table_offsets[obj])
+                self.object_table[obj].read_knt(br, self.property_flags)
+            elif self.property_flags.isWeightedObject():
                 self.object_table[obj] = PrimMeshWeighted()
                 self.object_table[obj].read(br, self.property_flags)
             else:
@@ -1063,12 +1605,33 @@ class PrimObjectHeader:
                 self.object_table[obj].read(br, self.property_flags)
 
     def write(self, br):
+        knt = self.game == "KNT"
         obj_offsets = []
         for obj in self.object_table:
             if obj is not None:
+                obj.game = self.game
+                if knt:
+                    self.prepare_knt(obj)
+                else:
+                    self.prepare_hm3(obj)
                 obj_offsets.append(obj.write(br, self.property_flags))
 
                 self.append_bb(obj.prim_object.min, obj.prim_object.max)
+
+        # HITMAN's PRIMs have frames, First Light's don't have the flag
+        if knt:
+            self.property_flags.bitfield &= ~0x2
+        elif getattr(self, "read_game", "HM3") == "KNT":
+            self.property_flags.bitfield |= 0x2
+
+        volume_offset = 0xFFFFFFFF
+        if knt and self.knt_volume is not None:
+            br.align(16)
+            volume_offset = self.knt_volume.write(br)
+            self.property_flags.bitfield |= KNT_HEADER_FLAG_VOLUME
+        else:
+            # HITMAN doesn't have this flag
+            self.property_flags.bitfield &= ~KNT_HEADER_FLAG_VOLUME
 
         obj_table_offset = br.tell()
         for offset in obj_offsets:
@@ -1085,6 +1648,8 @@ class PrimObjectHeader:
         else:
             br.writeUInt(self.bone_rig_resource_index)
 
+        if knt:
+            br.writeUInt(volume_offset)
         br.writeUInt(len(obj_offsets))
         br.writeUInt(obj_table_offset)
 
@@ -1094,6 +1659,44 @@ class PrimObjectHeader:
         if br.tell() % 8 != 0:
             br.writeUInt(0)
         return header_offset
+
+    def prepare_knt(self, obj):
+        """
+        Gets a mesh read from a HITMAN PRIM ready to be written for First Light: what doesn't
+        fit is left out
+        """
+        if obj.prim_object.sub_type == PrimObjectSubtype.Weighted:
+            limit = max_influences("KNT", obj.knt_block is not None)
+            packed = False
+            for vertex in obj.sub_mesh.vertexBuffer.vertices:
+                influences = [
+                    (j, w)
+                    for js, ws in zip(vertex.joint, vertex.weight)
+                    for j, w in zip(js, ws)
+                    if w > 0
+                ]
+                if len(influences) > limit or any(w > 0 for w in vertex.weight[1]):
+                    PrimMeshWeighted.pack_weights(vertex, influences, limit)
+                    packed = True
+            if packed or obj.bone_info.game != "KNT":
+                obj.build_bone_tables()
+
+    def prepare_hm3(self, obj):
+        """Gets a mesh read from a First Light PRIM ready to be written for HITMAN"""
+        if obj.prim_object.sub_type == PrimObjectSubtype.Weighted:
+            if obj.bone_info.game == "HM3":
+                return
+            for vertex in obj.sub_mesh.vertexBuffer.vertices:
+                for joints, weights in zip(vertex.joint, vertex.weight):
+                    for k in range(4):
+                        if weights[k] <= 0:
+                            joints[k] = 0
+                        elif joints[k] >= HM3_MAX_BONES:
+                            raise ValueError(
+                                "Bone index %d is too high for a weighted mesh of HITMAN, "
+                                "which can have %d bones" % (joints[k], HM3_MAX_BONES)
+                            )
+            obj.build_bone_tables()
 
     def append_bb(self, bb_min: [], bb_max: []):
         for axis in range(3):
@@ -1111,8 +1714,12 @@ def readHeader(br):
     header_values.prims.read(br)
     header_values.property_flags = PrimObjectHeaderPropertyFlags(br.readUInt())
     header_values.bone_rig_resource_index = br.readUInt()
-    br.readUInt()
-    br.readUInt()
+    fields = [br.readUInt() for _ in range(3)]
+    if not object_table_fits(fields[0], fields[1], offset) and \
+            object_table_fits(fields[1], fields[2], offset):
+        header_values.game = "KNT"
+    else:
+        br.seek(br.tell() - 4)
     header_values.min = br.readFloatVec(3)
     header_values.max = br.readFloatVec(3)
     return header_values
