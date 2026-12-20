@@ -108,25 +108,27 @@ def load_rig(path, mjba=None):
     return rig
 
 
-def find_rig(mjba_path, mjba):
-    """
-    Look for the MRTR of a MJBA in its folder, and in the MRTR folder next to it (this is
-    how RPKG Tool extracts files).
-    """
+def _candidates(mjba_path, kind):
+    """Files of a kind in the folder of a MJBA, and in the folder of that kind next to it"""
     folder = os.path.dirname(os.path.abspath(mjba_path))
     candidates = {}  # the same file can match both patterns on Windows
-    for path in (folder, os.path.join(os.path.dirname(folder), "MRTR")):
-        for extension in ("mrtr", "MRTR"):
+    for path in (folder, os.path.join(os.path.dirname(folder), kind)):
+        for extension in (kind.lower(), kind):
             pattern = os.path.join(glob.escape(path), "*." + extension)
             candidates.update((os.path.normcase(p), p) for p in glob.glob(pattern))
+    return sorted(candidates.values())
 
-    # The meta file lists the hash of the MRTR that the animation needs
+
+def find_dependency(mjba_path, kind):
+    """A file of a kind whose hash is listed in the meta file of a MJBA (RPKG Tool)"""
     meta = b""
     for extension in (".meta", ".meta.json", ".meta.JSON"):
         if os.path.isfile(mjba_path + extension):
             with open(mjba_path + extension, "rb") as f:
                 meta += f.read().upper() if "json" in extension.lower() else f.read()
-    for path in sorted(candidates.values()):
+    if not meta:
+        return None
+    for path in _candidates(mjba_path, kind):
         name = os.path.basename(path).split(".")[0].upper()
         try:
             packed = struct.pack("<Q", int(name, 16))
@@ -134,9 +136,21 @@ def find_rig(mjba_path, mjba):
             continue
         if len(name) == 16 and (name.encode() in meta or packed in meta):
             return path
+    return None
+
+
+def find_rig(mjba_path, mjba):
+    """
+    Look for the MRTR of a MJBA in its folder, and in the MRTR folder next to it (this is
+    how RPKG Tool extracts files).
+    """
+    found = find_dependency(mjba_path, "MRTR")
+    if found:
+        return found
+    candidates = _candidates(mjba_path, "MRTR")
 
     fitting = []
-    for path in sorted(candidates.values()):
+    for path in candidates:
         try:
             bones = len(read_rig(path).hierarchy.bone_parents)
         except (MjbaError, OSError):
@@ -152,6 +166,107 @@ def find_rig(mjba_path, mjba):
     )
 
 
+def build_armature(context, rig, name):
+    """An armature with the bones of a rig, in meters"""
+    data = bpy.data.armatures.new(name)
+    obj = bpy.data.objects.new(name, data)
+    collection = context.view_layer.active_layer_collection.collection
+    collection.objects.link(obj)
+    for other in context.view_layer.objects:
+        other.select_set(False)
+    context.view_layer.objects.active = obj
+    obj.select_set(True)
+    bpy.ops.object.mode_set(mode="EDIT")
+    rest = np.array(rig.rest_global, float)
+    heads = rest[:, :3, 3] * 0.01
+    for i, bone_name in enumerate(rig.names):
+        bone = data.edit_bones.new(bone_name)
+        children = [c for c, p in enumerate(rig.parents) if p == i]
+        lengths = [np.linalg.norm(heads[c] - heads[i]) for c in children]
+        length = max([x for x in lengths if x > 1e-3] or [0.05])
+        bone.head, bone.tail = (0, 0, 0), (0, min(length, 0.3), 0)
+        matrix = rest[i].copy()
+        matrix[:3, 3] = heads[i]
+        bone.matrix = Matrix(matrix.tolist())
+    for i, parent in enumerate(rig.parents):
+        if parent >= 0:
+            data.edit_bones[rig.names[i]].parent = data.edit_bones[rig.names[parent]]
+    bpy.ops.object.mode_set(mode="OBJECT")
+    data.display_type = "STICK"
+    return obj
+
+
+def camera_bone(obj):
+    """The bone that camera animations move (CAM_02), or None"""
+    names = [b.name for b in obj.data.bones if b.name.lower().startswith("cam")]
+    return sorted(names)[-1] if names else None
+
+
+def find_camera(obj):
+    for child in obj.children:
+        if child.type == "CAMERA":
+            return child
+    return None
+
+
+def attach_camera(context, obj, armature_map, names):
+    """A Blender camera that follows the camera bone of a camera rig"""
+    bone_name = camera_bone(obj)
+    camera = find_camera(obj)
+    if bone_name is None:
+        return camera
+    if camera is None:
+        data = bpy.data.cameras.new(obj.name + " Camera")
+        camera = bpy.data.objects.new(obj.name + " Camera", data)
+        for collection in obj.users_collection:
+            collection.objects.link(camera)
+    setup_fov(camera)
+    camera.data.clip_start, camera.data.clip_end = 0.05, 5000
+    camera.parent = obj
+    camera.parent_type = "BONE"
+    camera.parent_bone = bone_name
+    camera.matrix_parent_inverse = Matrix()
+    # Bone children sit at the tail of the bone. Glacier cameras look along -Z of the
+    # bone (in the rig's axes) with Y up, the same as Blender cameras.
+    bone = obj.data.bones[bone_name]
+    axes = np.eye(4)
+    index = names.index(bone_name) if bone_name in names else None
+    if index is not None and index in armature_map.axes:
+        axes[:3, :3] = armature_map.axes[index].T
+    camera.matrix_basis = Matrix.Translation((0, -bone.length, 0)) @ Matrix(axes.tolist())
+    context.scene.camera = camera
+    return camera
+
+
+def setup_fov(camera, degrees=45.0):
+    """
+    The field of view of a camera is a property in degrees (vertical, like the game's
+    m_fFovYDeg), it sets the lens with a driver
+    """
+    camera.data.sensor_fit = "VERTICAL"
+    if FOV not in camera.keys():
+        camera[FOV] = float(degrees)
+    if hasattr(camera, "id_properties_ui"):  # Blender 3.0 and later
+        camera.id_properties_ui(FOV).update(
+            min=1.0, max=170.0, description="Vertical field of view in degrees"
+        )
+    camera.data.driver_remove("lens")
+    driver = camera.data.driver_add("lens").driver
+    driver.type = "SCRIPTED"
+    variable = driver.variables.new()
+    variable.name = "fov"
+    variable.targets[0].id_type = "OBJECT"
+    variable.targets[0].id = camera
+    variable.targets[0].data_path = '["%s"]' % FOV
+    driver.expression = "%.4f / (2 * tan(radians(fov) / 2))" % camera.data.sensor_height
+
+
+def camera_fov(camera):
+    if FOV in camera.keys():
+        return float(camera[FOV])
+    return math.degrees(camera.data.angle_y)
+
+
 def map_armature(obj, rig, mjba, keep_lengths):
     bones, pending = [], [b for b in obj.data.bones if b.parent is None]
     while pending:
@@ -161,7 +276,15 @@ def map_armature(obj, rig, mjba, keep_lengths):
     names = [b.name for b in bones]
     parents = [names.index(b.parent.name) if b.parent else -1 for b in bones]
     rest = np.array([[list(row) for row in b.matrix_local] for b in bones])
-    result = ArmatureMap(rig, mjba, names, parents, rest, keep_lengths)
+    # Camera rigs differ only in the name of the camera bone (CAM_010, CAM_02, ...), a
+    # camera armature takes the animation of any of them
+    matching = list(names)
+    rig_camera = [n for n in rig.names if n.lower().startswith("cam")]
+    if len(mjba.curve) and len(rig_camera) == 1 and rig_camera[0] not in names:
+        ours = camera_bone(obj)
+        if ours is not None:
+            matching[names.index(ours)] = rig_camera[0]
+    result = ArmatureMap(rig, mjba, matching, parents, rest, keep_lengths)
     if not result.bone_to_rig:
         raise MjbaError(
             '"%s" has none of the bones that are used in this animation' % obj.name
@@ -334,23 +457,32 @@ def export_animation(
 
     scene = context.scene
     fps = scene.render.fps / scene.render.fps_base
-    absolution = hasattr(mjba, "source_type")
-    if not absolution:
-        if abs(fps - round(fps)) > 1e-3:
-            raise MjbaError("The frame rate has to be a whole number, it is %.3f" % fps)
+    if abs(fps - round(fps)) < 1e-3:
         fps = round(fps)
 
-    pose, matrices, fov = [], [], []
+    camera = find_camera(obj) if len(mjba.curve) else None
+    channels = face_channels(obj)
+    pose, matrices, fov, scales, face = [], [], [], [], []
     current = scene.frame_current
+    first, last = scene.frame_start, scene.frame_end
+    action = obj.animation_data.action if obj.animation_data else None
+    if action_range:
+        if action is None:
+            raise MjbaError("The armature has no action, select a strip and press Tab")
+        first, last = (int(round(f)) for f in action.frame_range)
     try:
-        for frame in range(scene.frame_start, scene.frame_end + 1):
+        for frame in range(first, last + 1):
             scene.frame_set(frame)
             evaluated = obj.evaluated_get(context.evaluated_depsgraph_get())
             bones = evaluated.pose.bones
             pose.append([[list(row) for row in bones[n].matrix] for n in names])
+            scales.append([list(bones[n].scale) for n in names])
             matrices.append([list(row) for row in evaluated.matrix_basis])
-            if FOV in obj.keys():
+            if camera is not None:
+                fov.append(camera_fov(camera.evaluated_get(context.evaluated_depsgraph_get())))
+            elif FOV in obj.keys():
                 fov.append(float(obj[FOV]))
+            face.append([float(obj[FACE + n]) for n in channels])
     finally:
         scene.frame_set(current)
 

@@ -50,7 +50,8 @@ def active_armature(context):
 
 
 class ImportMJBA(Operator, ImportHelper):
-    """Load an animation from a .mjba file on the selected armature"""
+    """Load an animation from a .mjba file on the selected armature. Without a
+    selected armature, one is made from the rig (MRTR), with a camera for camera rigs"""
 
     bl_idname = "import_anim.mjba"
     bl_label = "Import MJBA Animation"
@@ -375,6 +376,86 @@ class GLACIER_PT_animationPanel(Panel):
         layout.separator()
         path_field("original_path", "Original MJBA:", "glacier_mjba")
         layout.operator(ExportMJBA.bl_idname, text="Export MJBA")
+
+        if obj is None:
+            return
+        from .bl_animation import find_camera
+
+        camera = find_camera(obj)
+        if camera is not None:
+            box = layout.box()
+            box.label(text="Camera", icon="CAMERA_DATA")
+            box.label(text=camera.name)
+            if "glacier_fov" in camera.keys():
+                box.prop(camera, '["glacier_fov"]', text="Field of View (vertical)")
+
+
+class GLACIER_PT_facePanel(Panel):
+    bl_idname = "GLACIER_PT_facePanel"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Glacier"
+    bl_label = "Facial Animation"
+    bl_parent_id = "GLACIER_PT_animationPanel"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return active_armature(context) is not None
+
+    def draw(self, context):
+        from .bl_animation import FACE, face_channels
+
+        layout = self.layout
+        obj = active_armature(context)
+        settings = context.scene.glacier_mjba
+        layout.label(text="Face Poses (BORG):")
+        layout.prop(settings, "borg_path", text="")
+        remembered = obj.get("glacier_borg") or obj.data.get("glacier_borg")
+        if not settings.borg_path and remembered:
+            layout.label(text=os.path.basename(remembered), icon="LINKED")
+        row = layout.row(align=True)
+        row.operator(GLACIER_OT_face_add.bl_idname, icon="ADD")
+        row.operator(GLACIER_OT_face_preview.bl_idname, icon="HIDE_OFF")
+        column = layout.column(align=True)
+        for name in face_channels(obj):
+            column.prop(obj, '["%s%s"]' % (FACE, name), text=name, slider=True)
+
+
+class GLACIER_PT_eventsPanel(Panel):
+    bl_idname = "GLACIER_PT_eventsPanel"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Glacier"
+    bl_label = "Events (ATMD)"
+    bl_parent_id = "GLACIER_PT_animationPanel"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    @classmethod
+    def poll(cls, context):
+        return active_armature(context) is not None
+
+    def draw(self, context):
+        layout = self.layout
+        action = active_action(context)
+        if action is None:
+            layout.label(text="Import or make an animation first", icon="INFO")
+            return
+        row = layout.row(align=True)
+        row.operator(ImportATMD.bl_idname, text="Import", icon="IMPORT")
+        row.operator(ExportATMD.bl_idname, text="Export", icon="EXPORT")
+        row = layout.row()
+        row.template_list(
+            "GLACIER_UL_events", "", action, "glacier_events", action, "glacier_event_index"
+        )
+        column = row.column(align=True)
+        column.operator(GLACIER_OT_event_add.bl_idname, text="", icon="ADD")
+        column.operator(GLACIER_OT_event_remove.bl_idname, text="", icon="REMOVE")
+        index = action.glacier_event_index
+        if 0 <= index < len(action.glacier_events):
+            bl_events.draw_event(layout.box(), action.glacier_events[index])
+        layout.label(text="Move events in the Action Editor", icon="INFO")
+        layout.label(text="(View > Show Pose Markers)")
 
 
 # ------------------------------------------------------------------------
