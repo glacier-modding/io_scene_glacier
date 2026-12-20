@@ -401,10 +401,11 @@ class ArmatureMap:
         return out
 
 
-def build_mjba(original, armature_map, pose, object_matrices, fps):
+def build_mjba(original, armature_map, pose, object_matrices, fps, fov=None):
     """
     Put a new animation in a copy of the original MJBA. object_matrices can be None to
-    keep the original root motion. Changes and returns original.
+    keep the original root motion, fov (degrees per frame) None to keep the original
+    field of view. Changes and returns original.
     """
     from .format import resample
 
@@ -431,7 +432,10 @@ def build_mjba(original, armature_map, pose, object_matrices, fps):
 
     original.rotations, original.positions = rotations, positions
     original.trajectory = np.array(trajectory)
-    original.curve = resample(original.curve, frames)
+    if fov is None:
+        original.curve = resample(original.curve, frames)
+    else:
+        original.curve = np.array(fov, "<f4")
     original.scales = resample(original.scales, frames)
     original.set_fps(fps)
     original.update_static()

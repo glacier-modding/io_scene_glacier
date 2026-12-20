@@ -13,8 +13,10 @@ from ..file_mrtr.format import MorphemeRig
 from .format import Mjba, MjbaError
 from .pose import ArmatureMap, Rig, build_mjba, continuous, decode_local, matrix_to_quat
 
+FOV = "glacier_fov"
 
-def load_rig(path):
+
+def read_rig(path):
     mrtr = MorphemeRig()
     try:
         with open(path, "rb") as f:
@@ -139,6 +141,22 @@ def import_animation(
                 mesh.matrix_parent_inverse = obj.matrix_world.inverted()
         matrices = armature_map.trajectory_to_object(mjba.trajectory)
         _insert_keys(obj, matrices, scene.frame_start, "Root Motion")
+
+    # Camera animations have a field of view (in degrees) for every frame
+    if FOV in obj.keys():
+        del obj[FOV]
+    if len(mjba.curve):
+        obj[FOV] = float(mjba.curve[0])
+        if hasattr(obj, "id_properties_ui"):  # Blender 3.0 and later
+            obj.id_properties_ui(FOV).update(
+                description="Field of view in degrees, exported with the animation"
+            )
+        steady = np.ptp(mjba.curve) < 1e-6
+        for i, value in enumerate(mjba.curve[:1] if steady else mjba.curve):
+            obj[FOV] = float(value)
+            obj.keyframe_insert(
+                data_path='["%s"]' % FOV, frame=scene.frame_start + i, group="Field of View"
+            )
     scene.frame_set(scene.frame_start)
 
     # These are the defaults when exporting
@@ -177,6 +195,8 @@ def export_animation(
             bones = evaluated.pose.bones
             pose.append([[list(row) for row in bones[n].matrix] for n in names])
             matrices.append([list(row) for row in evaluated.matrix_basis])
+            if FOV in obj.keys():
+                fov.append(float(obj[FOV]))
     finally:
         scene.frame_set(current)
 
