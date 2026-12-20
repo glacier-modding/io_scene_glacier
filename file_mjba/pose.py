@@ -431,6 +431,27 @@ class ArmatureMap:
         return out
 
 
+def blank_mjba(rig):
+    """
+    A one frame MJBA in the rest pose of a rig, to start a new animation from. Every bone
+    but the first (CharacterWorldSpaceTM) is animated.
+    """
+    from .format import SOURCE_HEADER, Mjba
+
+    mjba = Mjba()
+    count = len(rig.names)
+    mjba.rig_bone_count = count
+    mjba.bones = list(range(1, count)) or [0]
+    rest = rig.rest[mjba.bones]
+    mjba.rotations = matrix_to_quat(rest[:, :3, :3])[None]
+    mjba.positions = rest[:, :3, 3][None]
+    mjba.uses_bind = np.zeros(len(mjba.bones), bool)
+    mjba.trajectory = np.array([[0, 0, 0, 1, 0, 0, 0, 0]], float)
+    mjba._header = SOURCE_HEADER
+    mjba.update_static()
+    return mjba
+
+
 def build_mjba(
     original,
     armature_map,

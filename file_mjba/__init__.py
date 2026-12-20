@@ -141,10 +141,13 @@ class ExportMJBA(Operator, ExportHelper):
         rig = bpy.path.abspath(settings.mrtr_path)
         if not rig and original == obj.get("glacier_mjba"):
             rig = obj.get("glacier_mrtr", "")
-        if not original:
+        if not rig and not original:
+            rig = obj.get("glacier_mrtr", "")
+        if not original and not rig:
             self.report(
                 {"ERROR"},
-                "Select the original MJBA in the Glacier tab of the 3D viewport's sidebar",
+                "Select the original MJBA in the Glacier tab of the 3D viewport's sidebar, "
+                "or for a new animation the rig (MRTR)",
             )
             return {"CANCELLED"}
         try:
@@ -375,6 +378,8 @@ class GLACIER_PT_animationPanel(Panel):
         layout.operator(ImportMJBA.bl_idname, text="Import MJBA")
         layout.separator()
         path_field("original_path", "Original MJBA:", "glacier_mjba")
+        if not settings.original_path and (obj is None or not obj.get("glacier_mjba")):
+            layout.label(text="None: a new animation for the rig", icon="INFO")
         layout.operator(ExportMJBA.bl_idname, text="Export MJBA")
 
         if obj is None:
@@ -388,6 +393,27 @@ class GLACIER_PT_animationPanel(Panel):
             box.label(text=camera.name)
             if "glacier_fov" in camera.keys():
                 box.prop(camera, '["glacier_fov"]', text="Field of View (vertical)")
+
+
+class GLACIER_PT_rigPanel(Panel):
+    bl_idname = "GLACIER_PT_rigPanel"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Glacier"
+    bl_label = "Rig (MRTR, BORG)"
+    bl_parent_id = "GLACIER_PT_animationPanel"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text="Animation rig (MRTR):")
+        row = layout.row(align=True)
+        row.operator("import_armature.glacier_mrtr", text="Import", icon="IMPORT")
+        row.operator("export_armature.glacier_mrtr", text="Export", icon="EXPORT")
+        layout.label(text="Mesh skeleton (BORG):")
+        row = layout.row(align=True)
+        row.operator("import_armature.glacier_borg", text="Import", icon="IMPORT")
+        row.operator("export_armature.glacier_borg", text="Export", icon="EXPORT")
 
 
 class GLACIER_PT_facePanel(Panel):
@@ -474,6 +500,7 @@ classes = [
     GLACIER_OT_event_remove,
     GLACIER_UL_events,
     GLACIER_PT_animationPanel,
+    GLACIER_PT_rigPanel,
     GLACIER_PT_facePanel,
     GLACIER_PT_eventsPanel,
 ]

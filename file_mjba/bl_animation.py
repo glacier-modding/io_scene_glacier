@@ -12,7 +12,7 @@ from mathutils import Matrix
 from .. import io_binary
 from ..file_mrtr.format import MorphemeRig
 from .format import Mjba, MjbaError
-from .pose import ArmatureMap, Rig, build_mjba, continuous, decode_local, matrix_to_quat
+from .pose import ArmatureMap, Rig, blank_mjba, build_mjba, continuous, decode_local, matrix_to_quat
 
 FOV = "glacier_fov"  # field of view of armatures without a camera
 FACE = "face_"  # prefix of the facial animation weights (custom properties)
@@ -336,6 +336,10 @@ def import_animation(
     if obj is None:
         name = os.path.basename(mrtr_path).split(".")[0]
         obj = build_armature(context, rig, name)
+        mrtr = read_rig(mrtr_path)
+        obj.data["glacier_mrtr_order"] = list(rig.names)
+        obj.data["glacier_trajectory"] = rig.names[mrtr.trajectory_bone_index]
+        obj.data["glacier_character_root"] = rig.names[mrtr.character_root_bone_index]
     names, armature_map = map_armature(obj, rig, mjba, keep_lengths)
     action_name = os.path.basename(mjba_path).split(".")[0]
     action = new_action(obj, action_name)
@@ -450,9 +454,16 @@ def export_animation(
     context, obj, filepath, original_path, mrtr_path="", keep_lengths=True,
     root_motion=True, action_range=False,
 ):
-    mjba = Mjba.load(original_path)
-    mrtr_path = mrtr_path or find_rig(original_path, mjba)
-    rig = load_rig(mrtr_path, mjba)
+    if original_path:
+        mjba = Mjba.load(original_path)
+        mrtr_path = mrtr_path or find_rig(original_path, mjba)
+        rig = load_rig(mrtr_path, mjba)
+    else:
+        # A new animation, started from the rest pose of the rig
+        if not mrtr_path:
+            raise MjbaError("A new animation needs the rig (MRTR) it is made for")
+        rig = load_rig(mrtr_path)
+        mjba = blank_mjba(rig)
     names, armature_map = map_armature(obj, rig, mjba, keep_lengths)
 
     scene = context.scene
@@ -460,7 +471,7 @@ def export_animation(
     if abs(fps - round(fps)) < 1e-3:
         fps = round(fps)
 
-    camera = find_camera(obj) if len(mjba.curve) else None
+    camera = find_camera(obj) if len(mjba.curve) or not original_path else None
     channels = face_channels(obj)
     pose, matrices, fov, scales, face = [], [], [], [], []
     current = scene.frame_current

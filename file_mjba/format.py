@@ -38,6 +38,11 @@ import numpy as np
 from .face import FaceAnimation
 
 PAD = b"\xcd"
+# The animation source header (ZAnimSourceIOI) is the same in every file, apart from the
+# offset of the facial animation at 0x40
+SOURCE_HEADER = bytes.fromhex(
+    "00" * 24 + "cd" * 24 + "0100" + "cd" * 6 + "48" + "00" * 23
+)
 POSITION_STEPS = 1 << 20
 
 
