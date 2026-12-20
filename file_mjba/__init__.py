@@ -1,10 +1,12 @@
 import os
 
 import bpy
-from bpy.props import BoolProperty, PointerProperty, StringProperty
-from bpy.types import Operator, Panel, PropertyGroup
+from bpy.props import BoolProperty, EnumProperty, PointerProperty, StringProperty
+from bpy.types import Operator, Panel, PropertyGroup, UIList
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
+from . import bl_events
+from ..file_atmd.format import AtmdError
 from .format import MjbaError
 
 # ------------------------------------------------------------------------
@@ -62,15 +64,13 @@ class ImportMJBA(Operator, ImportHelper):
         default=True,
     )
 
-    @classmethod
-    def poll(cls, context):
-        return active_armature(context) is not None
-
     def execute(self, context):
         from . import bl_animation
 
+        if context.object is not None and context.object.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
         try:
-            warnings = bl_animation.import_animation(
+            _, warnings = bl_animation.import_animation(
                 context,
                 active_armature(context),
                 self.filepath,
@@ -107,6 +107,13 @@ class ExportMJBA(Operator, ExportHelper):
         default=True,
     )
 
+    action_range: BoolProperty(
+        name="Action Frame Range",
+        description="Export the frames of the armature's action instead of the scene's "
+        "frame range (for an animation of a sequence: select its strip, press Tab)",
+        default=False,
+    )
+
     @classmethod
     def poll(cls, context):
         return active_armature(context) is not None
@@ -141,6 +148,7 @@ class ExportMJBA(Operator, ExportHelper):
                 rig,
                 self.keep_lengths,
                 self.root_motion,
+                self.action_range,
             )
         except (MjbaError, OSError) as error:
             self.report({"ERROR"}, str(error))
@@ -149,6 +157,182 @@ class ExportMJBA(Operator, ExportHelper):
             {"INFO"}, "Saved %d frames to %s" % (frames, os.path.basename(self.filepath))
         )
         return {"FINISHED"}
+
+
+def active_action(context):
+    obj = active_armature(context)
+    if obj is None or obj.animation_data is None:
+        return None
+    return obj.animation_data.action
+
+
+class GLACIER_OT_face_preview(Operator):
+    """Key the face bones from the facial animation weights, with the face poses of
+    the BORG, to see the facial animation. Run it again after editing the weights"""
+
+    bl_idname = "glacier.face_preview"
+    bl_label = "Preview Face"
+    bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return active_action(context) is not None
+
+    def execute(self, context):
+        from . import bl_face
+
+        try:
+            count = bl_face.preview(context, active_armature(context))
+        except MjbaError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        self.report({"INFO"}, "Keyed %d face bones" % count)
+        return {"FINISHED"}
+
+
+def _face_pose_items(self, context):
+    from . import bl_face
+
+    obj = active_armature(context)
+    names = bl_face.pose_names(context, obj) if obj is not None else []
+    _face_pose_items.cache = [(n, n, "") for n in names] or [("", "No face poses", "")]
+    return _face_pose_items.cache
+
+
+class GLACIER_OT_face_add(Operator):
+    """Add a weight for a face pose of the BORG to the facial animation"""
+
+    bl_idname = "glacier.face_add"
+    bl_label = "Add Face Pose"
+    bl_options = {"UNDO"}
+    bl_property = "pose"
+
+    pose: EnumProperty(name="Face Pose", items=_face_pose_items)
+
+    @classmethod
+    def poll(cls, context):
+        return active_armature(context) is not None
+
+    def invoke(self, context, event):
+        context.window_manager.invoke_search_popup(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        from . import bl_face
+
+        if not self.pose:
+            self.report({"ERROR"}, "Select the BORG of the character first")
+            return {"CANCELLED"}
+        bl_face.add_channel(active_armature(context), self.pose)
+        return {"FINISHED"}
+
+
+class ImportATMD(Operator, ImportHelper):
+    """Load the events of an animation (.atmd) on the action of the selected armature"""
+
+    bl_idname = "import_anim.atmd"
+    bl_label = "Import ATMD Events"
+    bl_options = {"UNDO"}
+    filename_ext = ".ATMD"
+    filter_glob: StringProperty(default="*.atmd", options={"HIDDEN"})
+
+    @classmethod
+    def poll(cls, context):
+        return active_action(context) is not None
+
+    def execute(self, context):
+        action = active_action(context)
+        first, last = bl_events.take_frames(action, context.scene)
+        try:
+            count = bl_events.import_events(action, self.filepath, first, last - first + 1)
+        except (AtmdError, OSError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        self.report({"INFO"}, "Loaded %d events" % count)
+        return {"FINISHED"}
+
+
+class ExportATMD(Operator, ExportHelper):
+    """Save the events of the selected armature's action to a .atmd file"""
+
+    bl_idname = "export_anim.atmd"
+    bl_label = "Export ATMD Events"
+    filename_ext = ".ATMD"
+    filter_glob: StringProperty(default="*.atmd", options={"HIDDEN"})
+
+    @classmethod
+    def poll(cls, context):
+        return active_action(context) is not None
+
+    def execute(self, context):
+        action = active_action(context)
+        # Events are placed in the frames that the MJBA is exported from
+        scene = context.scene
+        try:
+            count = bl_events.export_events(
+                action, self.filepath, scene.frame_start,
+                scene.frame_end - scene.frame_start + 1,
+            )
+        except (AtmdError, OSError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        self.report({"INFO"}, "Saved %d events" % count)
+        return {"FINISHED"}
+
+
+class GLACIER_OT_event_add(Operator):
+    """Add an event at the current frame"""
+
+    bl_idname = "glacier.event_add"
+    bl_label = "Add Event"
+    bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return active_action(context) is not None
+
+    def execute(self, context):
+        action = active_action(context)
+        current = action.glacier_events[action.glacier_event_index] if (
+            0 <= action.glacier_event_index < len(action.glacier_events)
+        ) else None
+        bl_events.add_event(
+            action, context.scene.frame_current, current.track if current else "Control"
+        )
+        action.glacier_event_index = len(action.glacier_events) - 1
+        return {"FINISHED"}
+
+
+class GLACIER_OT_event_remove(Operator):
+    """Remove the selected event"""
+
+    bl_idname = "glacier.event_remove"
+    bl_label = "Remove Event"
+    bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        action = active_action(context)
+        return action is not None and 0 <= action.glacier_event_index < len(
+            action.glacier_events
+        )
+
+    def execute(self, context):
+        action = active_action(context)
+        bl_events.remove_event(action, action.glacier_event_index)
+        action.glacier_event_index = max(0, action.glacier_event_index - 1)
+        return {"FINISHED"}
+
+
+class GLACIER_UL_events(UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_property):
+        marker = data.pose_markers.get(item.name)
+        frame = marker.frame if marker is not None else round(item.frame)
+        row = layout.row()
+        row.label(text="%d" % frame)
+        row.label(text=item.track)
+        row.label(text=str(item.event_id))
+        row.label(text=bl_events._short(item.data_type) if item.data_type != "void" else "")
 
 
 # ------------------------------------------------------------------------
@@ -194,7 +378,16 @@ classes = [
     MjbaSettings,
     ImportMJBA,
     ExportMJBA,
+    GLACIER_OT_face_preview,
+    GLACIER_OT_face_add,
+    ImportATMD,
+    ExportATMD,
+    GLACIER_OT_event_add,
+    GLACIER_OT_event_remove,
+    GLACIER_UL_events,
     GLACIER_PT_animationPanel,
+    GLACIER_PT_facePanel,
+    GLACIER_PT_eventsPanel,
 ]
 
 

@@ -4,13 +4,20 @@ Reader/writer for MJBA (Morpheme joint animation) files.
 Layout, verified against HITMAN 3 (World of Assassination) files:
 
 0x00    int64 reference index of the MRTR, int64 reference index of the ATMD (-1 = none)
-0x10    3x4 float matrix
-0x40    float curve:  uint64 data offset, uint32 count, uint32 fps, float[count]
-        scale track:  uint64 data offset, uint32 frames, uint32 bones, uint32 fps, pad,
-                      float3[frames][bones]
+0x10    3x4 float matrix: the start of the take in its scene. Its rows are the x, y
+        and z axes, the last one the position in meters. Camera takes are placed with
+        it, the trajectory moves them from there.
+0x40    field of view: uint64 data offset, uint32 count, uint32 fps, float[count]
+        (degrees, vertical, camera takes only)
+        bone scales:  uint64 data offset, uint32 frames, uint32 bones, uint32 fps (the
+                      whole part of the frame rate of the animation), pad, float3[frames][bones]
         bone map:     uint32 rig bone count, uint32 animated bone count, uint64 offset x2,
                       uint16 rig->animation (0xFFFF = not animated), uint16 animation->rig
-        ...           aligned to 128 bytes, then the animation itself
+        ...           aligned to 128 bytes, then the animation source header
+                      (ZAnimSourceIOI, 0x50 bytes). Its uint64 at 0x40 is the offset of
+                      the facial animation from the start of the header, 0 = none.
+        the animation itself, the trajectory (root motion, 8 floats a frame: rotation
+        xyzw, position xyz in centimeters, pad), then the facial animation (face.py)
 
 Rotations are 4x uint16: value / 32767 - 1.
 Positions are three signed 21 bit integers (z, y, x from the lowest bit) times a
@@ -145,7 +152,7 @@ class Mjba:
         pos = 0x50
         self.curve = np.frombuffer(take(count * 4), "<f4")
 
-        _, frames, channels, self.fps = get("QIII", pos)
+        _, frames, channels, whole_fps = get("QIII", pos)
         pos += 24
         self.scales = np.frombuffer(take(frames * channels * 12), "<f4").reshape(
             frames, channels, 3
@@ -164,8 +171,11 @@ class Mjba:
         self.position_scale = np.array(get("3f", anim + 40), float)
         has_bind = data[anim + 52]
         end = anim + 24 + size
-        if stored_count != bone_count or fps != self.fps or frame_count == 0:
+        # The animation's frame rate can have a fraction (29.97), the bone scale header
+        # only keeps the whole part
+        if stored_count != bone_count or int(fps) != whole_fps or frame_count == 0:
             raise MjbaError("Unknown MJBA layout")
+        self.fps = fps if fps != int(fps) else int(fps)
 
         pos = anim + 56
         mask_size = (bone_count + 63) // 64 * 8
@@ -203,14 +213,27 @@ class Mjba:
                 bind_pos[:bone_count],
                 bind_pos[bone_count:],
             )
-        if not 0 <= end - pos < 16:
+        # Some single pose files have no size, no padding and no trajectory
+        self.has_trajectory = size != 0
+        if not self.has_trajectory:
+            self.trajectory = np.zeros((frame_count, 8))
+            self.trajectory[:, 3] = 1
+        else:
+            if not 0 <= end - pos < 16:
+                raise MjbaError("Unknown MJBA layout")
+            pos = end
+            self.trajectory = (
+                np.frombuffer(take(frame_count * 32), "<f4")
+                .reshape(-1, 8)
+                .astype(float)
+            )
+        face_offset, = struct.unpack_from("<Q", self._header, 0x40)
+        if face_offset:
+            if anim - 0x50 + face_offset != pos:
+                raise MjbaError("Unknown MJBA layout (facial animation)")
+            self.face = FaceAnimation.from_bytes(data[pos:])
+        elif pos != len(data):
             raise MjbaError("Unknown MJBA layout")
-
-        pos = end
-        self.trajectory = (
-            np.frombuffer(take(frame_count * 32), "<f4").reshape(-1, 8).astype(float)
-        )
-        self._events = data[pos:]
         return self
 
     # -------------------------------------------------------------- writing
@@ -235,10 +258,11 @@ class Mjba:
         self.static_positions = (pos == pos[:1]).all(axis=0)
 
     def set_fps(self, fps):
-        self.fps = int(fps)
+        fps = float(np.float32(fps))
+        self.fps = int(fps) if fps == int(fps) else fps
         if len(self.curve):
             # The data follows the header. A file without a curve can have offset 0.
-            self.curve_header = (16, self.fps)
+            self.curve_header = (16, int(round(self.fps)))
 
     def save(self, path):
         data = self.to_bytes()
@@ -258,7 +282,8 @@ class Mjba:
         )
         out += np.asarray(self.curve, "<f4").tobytes()
         scale_frames, scale_bones = self.scales.shape[:2]
-        out += struct.pack("<QIII", 0x18, scale_frames, scale_bones, self.fps) + PAD * 4
+        out += struct.pack("<QIII", 0x18, scale_frames, scale_bones, int(self.fps))
+        out += PAD * 4
         out += np.asarray(self.scales, "<f4").tobytes()
 
         base = len(out)
@@ -308,12 +333,14 @@ class Mjba:
         out += encode_positions(self.positions[:, ~static])
         if has_bind:
             out += encode_positions(self.bind[2]) + encode_positions(self.bind[3])
-        align(16, base)
-        struct.pack_into("<I", out, anim + 24, len(out) - anim - 24)
-
-        out += np.asarray(self.trajectory, "<f4").tobytes()
-        if self._events:
-            # The offset is relative to the start of the animation header
-            struct.pack_into("<Q", out, anim - 16, len(out) - header_start)
-            out += self._events
+        if self.has_trajectory:
+            align(16, base)
+            struct.pack_into("<I", out, anim + 24, len(out) - anim - 24)
+            out += np.asarray(self.trajectory, "<f4").tobytes()
+        # The offset is relative to the start of the animation source header
+        face_offset = 0
+        if self.face is not None and len(self.face.names):
+            face_offset = len(out) - header_start
+            out += self.face.to_bytes(face_offset)
+        struct.pack_into("<Q", out, header_start + 0x40, face_offset)
         return bytes(out)
