@@ -36,11 +36,22 @@ class MjbaSettings(PropertyGroup):
         subtype="FILE_PATH",
     )
 
+    edit_rig_skip: StringProperty(
+        name="Leave Out",
+        description="Bones whose names contain one of these (separated by commas) get no bone in the "
+        "edit rig, they keep following their parent",
+        default="xtra, attacher, nub, twist, fa_, _target, mus_, slot, face",
+    )
+
 
 def active_armature(context):
+    """The selected game armature (also when its mesh or its edit rig is selected)"""
+    from .bl_edit_rig import game_armature
+
     obj = context.object
     if obj is not None and obj.type == "MESH":
         obj = obj.find_armature()
+    obj = game_armature(obj)
     return obj if obj is not None and obj.type == "ARMATURE" else None
 
 
@@ -238,6 +249,58 @@ class GLACIER_OT_face_add(Operator):
         return {"FINISHED"}
 
 
+class GLACIER_OT_edit_rig_add(Operator):
+    """Animate with a simple rig: a new armature with only the main bones, each pointing at the next one. \
+The game armature follows it, and Export MJBA saves what it shows"""
+
+    bl_idname = "glacier.edit_rig_add"
+    bl_label = "Add Edit Rig"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        from .bl_edit_rig import edit_rig_of
+
+        obj = active_armature(context)
+        return obj is not None and edit_rig_of(obj) is None
+
+    def execute(self, context):
+        from .bl_edit_rig import add_edit_rig
+
+        obj = active_armature(context)
+        rig = add_edit_rig(context, obj, context.scene.glacier_mjba.edit_rig_skip)
+        self.report({"INFO"}, "Animate %s, %d bones" % (rig.name, len(rig.data.bones) // 2))
+        return {"FINISHED"}
+
+
+class GLACIER_OT_edit_rig_apply(Operator):
+    """Key the game armature with the edit rig's animation, then remove the edit rig"""
+
+    bl_idname = "glacier.edit_rig_apply"
+    bl_label = "Apply Edit Rig"
+    bl_options = {"REGISTER", "UNDO"}
+
+    bake: BoolProperty(
+        name="Keep Animation",
+        description="Key the game armature with the edit rig's animation. Without it, the edit rig "
+        "is removed and the game armature goes back to its own animation",
+        default=True,
+    )
+
+    @classmethod
+    def poll(cls, context):
+        from .bl_edit_rig import edit_rig_of
+
+        obj = active_armature(context)
+        return obj is not None and edit_rig_of(obj) is not None
+
+    def execute(self, context):
+        from .bl_edit_rig import remove_edit_rig
+
+        remove_edit_rig(context, active_armature(context), self.bake)
+        return {"FINISHED"}
+
+
 class ImportATMD(Operator, ImportHelper):
     """Load the events of an animation (.atmd) on the action of the selected armature"""
 
@@ -395,6 +458,30 @@ class GLACIER_PT_animationPanel(Panel):
                 box.prop(camera, '["glacier_fov"]', text="Field of View (vertical)")
 
 
+class GLACIER_PT_editRigPanel(Panel):
+    bl_idname = "GLACIER_PT_editRigPanel"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Glacier"
+    bl_label = "Edit Rig"
+    bl_parent_id = "GLACIER_PT_animationPanel"
+
+    def draw(self, context):
+        from .bl_edit_rig import edit_rig_of
+
+        layout = self.layout
+        obj = active_armature(context)
+        rig = edit_rig_of(obj) if obj is not None else None
+        if rig is None:
+            layout.prop(context.scene.glacier_mjba, "edit_rig_skip")
+            layout.operator(GLACIER_OT_edit_rig_add.bl_idname, icon="BONE_DATA")
+            return
+        layout.label(text="Animate " + rig.name, icon="ARMATURE_DATA")
+        row = layout.row(align=True)
+        row.operator(GLACIER_OT_edit_rig_apply.bl_idname, text="Apply", icon="CHECKMARK").bake = True
+        row.operator(GLACIER_OT_edit_rig_apply.bl_idname, text="Discard", icon="X").bake = False
+
+
 class GLACIER_PT_rigPanel(Panel):
     bl_idname = "GLACIER_PT_rigPanel"
     bl_space_type = "VIEW_3D"
@@ -489,6 +576,8 @@ class GLACIER_PT_eventsPanel(Panel):
 # ------------------------------------------------------------------------
 
 classes = [
+    GLACIER_OT_edit_rig_add,
+    GLACIER_OT_edit_rig_apply,
     MjbaSettings,
     ImportMJBA,
     ExportMJBA,
@@ -500,6 +589,7 @@ classes = [
     GLACIER_OT_event_remove,
     GLACIER_UL_events,
     GLACIER_PT_animationPanel,
+    GLACIER_PT_editRigPanel,
     GLACIER_PT_rigPanel,
     GLACIER_PT_facePanel,
     GLACIER_PT_eventsPanel,
