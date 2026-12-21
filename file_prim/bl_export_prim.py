@@ -33,17 +33,22 @@ FRAME_TURN_EPSILON = 1e-6
 def save_prim(
     selected_collection,
     filepath: str,
-    hitbox_slider: int,
+    hitbox_slider=(32,),
     force_highres_flag: bool = False,
     export_scene: bool = False,
     export_all_collections: bool = False,
     collection_folders: bool = False,
     export_materials_textures: bool = False,
     export_geomentity: bool = False,
+    game: str = "COLLECTION",
+    export_vtxd: bool = False,
+    vtxd_filepath: str = "",
 ):
     """
-    Export the selected collection to a prim
-    Writes to the given path.
+    Export the selected collection to a prim, for @p game (HM3 or KNT, see format.GAMES),
+    or the game set on the collection
+    Writes to the given path, and the "VTXD" colour attribute of the meshes as a VertexData
+    beside it when @p export_vtxd, or to @p vtxd_filepath.
     Returns "FINISHED" when successful
     """
     export_file = os.fsencode(filepath)
@@ -280,8 +285,28 @@ def save_prim(
         if os.path.exists(prim_export_path):
             os.remove(prim_export_path)
         bre = io_binary.BinaryReader(open(prim_export_path, "wb"))
-        prim.write(bre)
+        try:
+            prim.write(bre)
+        except ValueError as error:
+            bre.close()
+            os.remove(prim_export_path)
+            BlenderUI.MessageBox(
+                '"%s": %s' % (collection.name, error), "Exporting error", "ERROR"
+            )
+            return {"CANCELLED"}
         bre.close()
+
+        if export_vtxd or vtxd_filepath:
+            from ..file_vtxd import bl_vtxd
+
+            path = vtxd_filepath or os.path.splitext(os.fsdecode(prim_export_path))[0] + ".VTXD"
+            bl_vtxd.write_vtxd(
+                path,
+                [
+                    getattr(o.sub_mesh, "vtxd_colors", None) or len(o.sub_mesh.vertexBuffer.vertices)
+                    for o in prim.header.object_table
+                ],
+            )
 
         if export_scene:
             write_prim_meta(prim_export_path + b".meta.json", materials)
@@ -596,9 +621,19 @@ def save_prim_sub_mesh(
     colors[:, 2] = prim_dots["colorB"]
     colors[:, 3] = prim_dots["colorA"]
 
+    from ..file_vtxd import bl_vtxd
+
+    prim_mesh.vtxd_colors = bl_vtxd.vertex_colors(mesh, blender_idxs)
+
+    linked_bones = None
+    if linked:
+        linked_bones = get_linked_bones(mesh, vertex_influences)[blender_idxs]
+
     for i, vertex in enumerate(prim_mesh.vertexBuffer.vertices):
         vertex = format.Vertex()
         vertex.position = positions[i]
+        if linked_bones is not None:
+            vertex.position = [float(c) for c in positions[i][:3]] + [float(linked_bones[i])]
         vertex.normal = normals[i]
         vertex.tangent = tangents[i]
         vertex.bitangent = bitangents[i]

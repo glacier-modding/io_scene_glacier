@@ -291,6 +291,22 @@ class ExportPRIM(bpy.types.Operator, ExportHelper):
         default=False,
     )
 
+    export_vtxd: BoolProperty(
+        name="Export vertex paint (.vtxd)",
+        description='Also save the "VTXD" colour attribute of the meshes as a VertexData '
+        "beside the PRIM, the vertex paint a placed PRIM can use",
+        default=False,
+    )
+
+    game: EnumProperty(
+        name="Game",
+        description="The game to save the PRIM for. Weighted meshes of 007 First Light "
+        "have up to 3 bones per vertex out of 1024, those of HITMAN up to 6 out of 255",
+        items=[("COLLECTION", "Collection's", "The game set on the collection, the game "
+                "its PRIM was imported from")] + GAME_ITEMS,
+        default="COLLECTION",
+    )
+
     def draw(self, context):
         if ".PRIM" not in self.filepath.upper():
             return
@@ -309,6 +325,7 @@ class ExportPRIM(bpy.types.Operator, ExportHelper):
         row.prop(self, "hitbox_slider")
         row = layout.row(align=True)
         row.prop(self, "force_highres_flag")
+        layout.prop(self, "export_vtxd")
         if self.export_scene:
             row = layout.row(align=True)
             row.prop(self, "export_all_collections")
