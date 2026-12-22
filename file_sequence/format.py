@@ -26,6 +26,7 @@ look along -Z with Y up, like Blender cameras.
 This file doesn't depend on Blender.
 """
 
+import hashlib
 import json
 import random
 
@@ -240,16 +241,21 @@ class Sequence:
         if track is None:
             raise ValueError("The sequence has no camera track (ZRenderDestinationTrack)")
         items = list(track.items)
-        if not items and cuts:
-            raise ValueError("The camera track has no item to copy")
         refs = []
         for n, (start, duration, camera) in enumerate(cuts):
             if n < len(items):
                 item = items[n]
-            else:
+            elif items:
                 key = self.new_entity_id()
                 entity = json.loads(json.dumps(items[-1].entity))
                 entity["name"] = "%s%02d" % (items[0].entity.get("name", "Camera"), n)
+                self.entities[key] = entity
+                item = Item(key, entity)
+            else:
+                key = self.new_entity_id()
+                entity = new_entity(
+                    "ActiveCameraItem%02d" % n, track.id, "zsingleactivecamerasource"
+                )
                 self.entities[key] = entity
                 item = Item(key, entity)
             item.set_time(start, duration)
@@ -259,6 +265,296 @@ class Sequence:
             self.entities.pop(item.id, None)
         set_prop(track.entity, "m_aItems", refs)
         track.items = [Item(r, self.entities[r]) for r in refs]
+
+
+# Making new sequences
+
+def module_entity(name):
+    """The factory and blueprint of an entity of an engine class, like zcameraentity"""
+    return (
+        "[modules:/%s.class].pc_entitytype" % name,
+        "[modules:/%s.class].pc_entityblueprint" % name,
+    )
+
+
+def new_entity(name, parent, kind, properties=None):
+    factory_path, blueprint_path = module_entity(kind)
+    return {
+        "parent": parent,
+        "name": name,
+        "factory": factory_path,
+        "blueprint": blueprint_path,
+        "properties": properties or {},
+    }
+
+
+def reference(value):
+    return {"type": "SEntityTemplateReference", "value": value, "postInit": True}
+
+
+def references(values):
+    return {"type": "TArray<SEntityTemplateReference>", "value": list(values), "postInit": True}
+
+
+def game_time(seconds):
+    return {"type": "ZGameTime", "value": {"m_nTicks": int(round(seconds * TICKS))}}
+
+
+def curve(data):
+    return {"type": "ZCurve", "value": {"data": data}}
+
+
+def transform(rotation=(0, 0, 0), position=(0, 0, 0)):
+    """An SMatrix43: rotation in degrees (X, then Y, then Z), position in meters"""
+    return {
+        "type": "SMatrix43",
+        "value": {
+            "rotation": dict(zip("xyz", (float(r) for r in rotation))),
+            "position": dict(zip("xyz", (float(p) for p in position))),
+        },
+    }
+
+
+def ioi_hash(path):
+    """The runtime ID of a resource path, like the game makes them"""
+    return "00" + hashlib.md5(path.lower().encode()).hexdigest().upper()[2:16]
+
+
+def new_document(name):
+    """An empty QuickEntity template for new sequences"""
+    path = "[assembly:/_pro/scenes/custom/sequences/%s.entitytemplate]" % name.lower()
+    root = "fffffffffffffffe"
+    factory_path, blueprint_path = module_entity("zspatialentity")
+    return {
+        "tempHash": ioi_hash(path + ".pc_entitytype"),
+        "tbluHash": ioi_hash(path + ".pc_entityblueprint"),
+        "rootEntity": root,
+        "entities": {
+            root: {
+                "parent": None,
+                "name": name,
+                "factory": factory_path,
+                "blueprint": blueprint_path,
+            }
+        },
+        "propertyOverrides": [],
+        "overrideDeletes": [],
+        "pinConnectionOverrides": [],
+        "pinConnectionOverrideDeletes": [],
+        "externalScenes": [],
+        "subType": "template",
+        "quickEntityVersion": 3.1,
+        "extraFactoryDependencies": [],
+        "extraBlueprintDependencies": [],
+        "comments": [],
+    }
+
+
+class SequenceBuilder:
+    """
+    Adds a new sequence to a QuickEntity document: an origin (the place the sequence plays,
+    with every new entity under it), the sequence, its camera track, and a group for every
+    camera and actor. A sequence of the same name made before is replaced.
+    """
+
+    def __init__(self, document, name, duration, origin=None, parent=None, letterbox=True):
+        self.document = document
+        self.entities = document["entities"]
+        self.duration = duration
+        if parent is None:
+            parent = document.get("rootEntity")
+        self.remove(name)
+        self.origin = self.add(
+            name + " Origin",
+            parent,
+            "zspatialentity",
+            {"m_mTransform": origin or transform()},
+        )
+        if parent is not None and parent in self.entities:
+            if factory(self.entities[parent]) in ("zspatialentity", "zcompositeentity"):
+                self.entities[self.origin]["properties"]["m_eidParent"] = reference(parent)
+        properties = {
+            "m_duration": game_time(duration),
+            "m_sequenceOrigin": reference(self.origin),
+            "m_aTracksAndGroups": references([]),
+            "m_bCanBeInterrupted": {"type": "bool", "value": True},
+        }
+        if letterbox:
+            properties["m_bLetterbox"] = {"type": "bool", "value": True}
+            properties["m_eLetterBoxAspect"] = {
+                "type": "ZSequenceEntity.ELetterBoxAspect",
+                "value": "LETTERBOXASPECT_CINEMASCOPE",
+            }
+        self.id = self.add(name, self.origin, "zsequenceentity", properties)
+        self.camera_track = self.add(
+            "Active Camera Track", self.id, "zrenderdestinationtrack", {"m_aItems": references([])}
+        )
+        self._list(self.id).append(self.camera_track)
+
+    def remove(self, name):
+        """Removes the sequence named name, with everything under its origin"""
+        old = [
+            k
+            for k, e in self.entities.items()
+            if factory(e) == "zsequenceentity" and e.get("name") == name
+        ]
+        for key in old:
+            origin = prop(self.entities[key], "m_sequenceOrigin")
+            top = origin if isinstance(origin, str) and origin in self.entities else key
+            doomed, pending = set(), [top]
+            while pending:
+                current = pending.pop()
+                doomed.add(current)
+                pending += [k for k, e in self.entities.items() if e.get("parent") == current]
+            for k in doomed:
+                self.entities.pop(k, None)
+
+    def new_id(self):
+        while True:
+            key = "cafe%012x" % random.getrandbits(48)
+            if key not in self.entities:
+                return key
+
+    def add(self, name, parent, kind, properties=None):
+        key = self.new_id()
+        self.entities[key] = new_entity(name, parent, kind, properties)
+        return key
+
+    def _list(self, key, name="m_aTracksAndGroups"):
+        return self.entities[key]["properties"][name]["value"]
+
+    def _item(self, name, track, kind, start, duration, properties):
+        item = self.add(
+            name,
+            track,
+            kind,
+            dict(
+                {"m_startTime": game_time(start), "m_duration": game_time(duration)},
+                **properties,
+            ),
+        )
+        self._list(track, "m_aItems").append(item)
+        return item
+
+    def _group(self, name, target):
+        group = self.add(
+            "EntityTrack_" + name,
+            self.id,
+            "zentitygroup",
+            {"m_targetEntity": reference(target), "m_aTracksAndGroups": references([])},
+        )
+        self._list(self.id).append(group)
+        return group
+
+    def _track(self, name, group, kind, properties=None):
+        track = self.add(
+            name,
+            group,
+            kind,
+            dict(
+                {
+                    "m_entityGroup": reference(group),
+                    "m_aItems": references([]),
+                    "m_bRestoreValueAfterEnd": {"type": "bool", "value": False},
+                },
+                **(properties or {}),
+            ),
+        )
+        self._list(group).append(track)
+        return track
+
+    def add_camera(self, name, curves, fov, space="CSPACE_SEQUENCE_ORIGIN", start=0.0, duration=None):
+        """
+        A camera moved by curves. curves: ZCurve data for m_CurveX, m_CurveY, m_CurveZ (meters)
+        and m_CurveRotX, m_CurveRotY, m_CurveRotZ (degrees); fov: ZCurve data of the
+        vertical field of view in degrees. Returns the camera's reference.
+        """
+        duration = self.duration - start if duration is None else duration
+        fov_now = float(fov[0][1]) if fov else 45.0
+        camera = self.add(
+            name,
+            self.origin,
+            "zcameraentity",
+            {
+                "m_mTransform": transform(),
+                "m_eidParent": reference(self.origin),
+                "m_eProjectionType": {"type": "ICameraEntity.EProjectionType", "value": "ePerspectiveRH"},
+                "m_fFovYDeg": {"type": "float32", "value": fov_now},
+                "m_fNearZ": {"type": "float32", "value": 0.05},
+                "m_fFarZ": {"type": "float32", "value": 3000.0},
+            },
+        )
+        group = self._group(name, camera)
+        track = self._track("TrajectoryTrack", group, "ztrajectorytrack")
+        properties = {k: curve(v) for k, v in curves.items()}
+        properties["m_eCoordinateSpace"] = {"type": "ECoordinateSpace", "value": space}
+        self._item("CurveTrajectoryItem", track, "zeulerangletrajectorysource", start, duration, properties)
+        track = self._track(
+            "FovTrack",
+            group,
+            "zentitypropertytrack",
+            {"m_sPropertyName": {"type": "ZString", "value": "m_fFovYDeg"}},
+        )
+        self._item("CurveItem", track, "zfloatcurvesource", start, duration, {"m_curve": curve(fov)})
+        return camera
+
+    def add_actor(self, name, target, animation, root_motion=True, space="CSPACE_SEQUENCE_ORIGIN", start=0.0, duration=None):
+        """
+        An entity of the scene (target: a local id or an external reference) that plays an
+        animation (MJBA runtime ID), with its root motion if root_motion
+        """
+        duration = self.duration - start if duration is None else duration
+        if isinstance(target, str) and target not in self.entities:
+            # The entity is in another brick, like 47 in the scenario: a stand-in with its ID,
+            # outside the origin, so the file is valid and copying the origin leaves it behind
+            self.entities[target] = new_entity(
+                "%s (stand-in: the entity is in your brick)" % name,
+                self.document.get("rootEntity"),
+                "zentity",
+            )
+        group = self._group(name, target)
+        resource = {
+            "type": "ZRuntimeResourceID",
+            "value": {"resource": animation, "flag": "5F"},
+        }
+        track = self._track(
+            "MorphemeBoneTrack",
+            group,
+            "zmorphemebonetrack",
+            {
+                "m_sSlotName": {"type": "ZString", "value": "FullBody"},
+                "m_bUpperBody": {"type": "bool", "value": False},
+            },
+        )
+        self._item("BoneResourceItem", track, "zmorphemebonesource", start, duration, {"m_animationResourceID": resource})
+        if root_motion:
+            track = self._track("MorphemeTrajectoryTrack", group, "zmorphemetrajectorytrack")
+            self._item(
+                "TrajectoryResourceItem",
+                track,
+                "zmorphemetrajectorysource",
+                start,
+                duration,
+                {
+                    "m_animationResourceID": resource,
+                    "m_eCoordinateSpace": {"type": "ECoordinateSpace", "value": space},
+                },
+            )
+        return group
+
+    def set_camera_cuts(self, cuts):
+        """cuts: [(start seconds, camera reference)], each lasting until the next"""
+        cuts = sorted(cuts, key=lambda c: c[0])
+        for n, (start, camera) in enumerate(cuts):
+            end = cuts[n + 1][0] if n + 1 < len(cuts) else self.duration
+            self._item(
+                "ActiveCameraItem%02d" % n,
+                self.camera_track,
+                "zsingleactivecamerasource",
+                start,
+                end - start,
+                {"m_pCamera": reference(camera)},
+            )
 
 
 def load(path):

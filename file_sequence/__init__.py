@@ -108,6 +108,49 @@ class ExportSequence(Operator, ExportHelper):
         return {"FINISHED"}
 
 
+class ExportNewSequence(Operator, ExportHelper):
+    """Make a new sequence from the cameras, actors and camera markers of the active
+    collection, and add it to a .entity.json (a new file, or a brick of your mod).
+    Exporting again with the same name replaces it"""
+
+    bl_idname = "export_scene.glacier_new_sequence"
+    bl_label = "Export New Sequence"
+    filename_ext = ".json"
+    filter_glob: StringProperty(default="*.json", options={"HIDDEN"})
+
+    sequence_name: StringProperty(
+        name="Name",
+        description="The name of the sequence entity",
+        default="SEQ_New",
+    )
+
+    def invoke(self, context, event):
+        if self.sequence_name == "SEQ_New" and context.collection is not None:
+            if context.collection.name.startswith("SEQ_"):
+                self.sequence_name = context.collection.name
+        return super().invoke(context, event)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, "sequence_name")
+        layout.label(text="From collection: %s" % context.collection.name)
+
+    def execute(self, context):
+        from . import bl_sequence
+
+        try:
+            _, warnings = bl_sequence.new_sequence(
+                context, self.filepath, self.sequence_name.strip() or "SEQ_New"
+            )
+        except (bl_sequence.SequenceError, OSError, ValueError, KeyError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        for warning in warnings[:20]:
+            self.report({"WARNING"}, warning)
+        self.report({"INFO"}, "Saved %s in %s" % (self.sequence_name, os.path.basename(self.filepath)))
+        return {"FINISHED"}
+
+
 class GLACIER_OT_dress_actor(Operator):
     """Make the selected character armatures (a PRIM imported with its BORG) follow the
     active armature (an actor of the sequence) bone by bone, to see the actor with a mesh"""
@@ -142,6 +185,37 @@ class GLACIER_OT_dress_actor(Operator):
         return {"FINISHED"}
 
 
+class GLACIER_OT_actor_target(Operator):
+    """Make the active armature an actor of new sequences: it plays its animation on the
+    entity whose ID you set (like Agent47_Default in the brick that has 47)"""
+
+    bl_idname = "glacier.actor_target"
+    bl_label = "Make Actor"
+    bl_options = {"UNDO"}
+
+    def execute(self, context):
+        context.object["glacier_actor_target"] = ""
+        return {"FINISHED"}
+
+
+class GLACIER_OT_camera_fov(Operator):
+    """Give the active camera the game's field of view (vertical, in degrees), which you can
+    key, and which drives its focal length"""
+
+    bl_idname = "glacier.camera_fov"
+    bl_label = "Add Field of View"
+    bl_options = {"UNDO"}
+
+    def execute(self, context):
+        import math
+
+        from ..file_mjba.bl_animation import setup_fov
+
+        camera = context.object
+        setup_fov(camera, math.degrees(camera.data.angle_y))
+        return {"FINISHED"}
+
+
 class GLACIER_PT_sequencePanel(Panel):
     bl_idname = "GLACIER_PT_sequencePanel"
     bl_space_type = "VIEW_3D"
@@ -154,6 +228,19 @@ class GLACIER_PT_sequencePanel(Panel):
         layout = self.layout
         scene = context.scene
         layout.operator(ImportSequence.bl_idname, text="Import Sequence", icon="IMPORT")
+        layout.operator(ExportNewSequence.bl_idname, text="Export New Sequence", icon="ADD")
+        obj = context.object
+        if obj is not None and obj.type == "ARMATURE":
+            if "glacier_actor_target" in obj.keys():
+                layout.prop(obj, '["glacier_actor_target"]', text="Actor Entity")
+            else:
+                layout.operator(GLACIER_OT_actor_target.bl_idname, icon="LINKED")
+        if obj is not None and obj.type == "CAMERA":
+            if "glacier_fov" in obj.keys():
+                layout.prop(obj, '["glacier_fov"]', text="Field of View (vertical)")
+            else:
+                layout.operator(GLACIER_OT_camera_fov.bl_idname, icon="CAMERA_DATA")
+        layout.operator(GLACIER_OT_dress_actor.bl_idname, icon="MOD_ARMATURE")
         if "glacier_sequence" not in scene.keys():
             return
         info = json.loads(scene["glacier_sequence"])
@@ -162,12 +249,18 @@ class GLACIER_PT_sequencePanel(Panel):
         layout.operator(ExportSequence.bl_idname, text="Export Sequence", icon="EXPORT")
         layout.label(text="Camera cuts are markers with a camera", icon="INFO")
         layout.label(text="(Timeline: Marker > Bind Camera to Markers)")
-        layout.separator()
-        layout.operator(GLACIER_OT_dress_actor.bl_idname, icon="MOD_ARMATURE")
-        layout.label(text="Select a character, then an actor", icon="INFO")
+        layout.label(text="Dress Actor: select a character, then an actor", icon="INFO")
 
 
-classes = [ImportSequence, ExportSequence, GLACIER_OT_dress_actor, GLACIER_PT_sequencePanel]
+classes = [
+    ImportSequence,
+    ExportSequence,
+    ExportNewSequence,
+    GLACIER_OT_dress_actor,
+    GLACIER_OT_actor_target,
+    GLACIER_OT_camera_fov,
+    GLACIER_PT_sequencePanel,
+]
 
 
 def menu_import(self, context):
@@ -176,6 +269,7 @@ def menu_import(self, context):
 
 def menu_export(self, context):
     self.layout.operator(ExportSequence.bl_idname, text="Glacier Sequence (.entity.json)")
+    self.layout.operator(ExportNewSequence.bl_idname, text="Glacier New Sequence (.entity.json)")
 
 
 def register():

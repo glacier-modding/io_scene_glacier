@@ -634,3 +634,138 @@ def export_sequence(context, path):
 
     seq.save(document, path, pretty)
     return changed
+
+
+ACTOR_TARGET = "glacier_actor_target"  # the entity an armature plays in a new sequence
+
+
+def _object_curves(obj, first, length, origin):
+    """ZCurves of the location (meters) and rotation (degrees) of obj over the scene range"""
+    action = obj.animation_data.action if obj.animation_data else None
+    if obj.rotation_mode != "XYZ":
+        raise SequenceError(
+            '"%s": set its rotation mode to XYZ Euler, the way sequences store rotations'
+            % obj.name
+        )
+    curves = {}
+    for (data_path, index), name in zip(EULER_PATHS, EULER):
+        scale = math.radians(1) if data_path == "rotation_euler" else 1.0
+        if action is None:
+            value = getattr(obj, data_path)[index] / scale
+            curves[name] = [[0, value, 0, 0, 0, 0, 0, value]]
+        else:
+            curves[name] = _read_curve(obj, action, data_path, index, first, length, scale)
+    if obj.parent != origin:
+        raise SequenceError(
+            '"%s": parent it to "%s", so its keys are relative to where the sequence plays'
+            % (obj.name, origin.name if origin else "nothing")
+        )
+    if obj.parent is not None and any(
+        abs(obj.matrix_parent_inverse[i][j] - (i == j)) > 1e-5 for i in range(4) for j in range(4)
+    ):
+        raise SequenceError(
+            '"%s": parent it with Object (Without Inverse), so its location is relative to '
+            "the origin" % obj.name
+        )
+    return curves
+
+
+def _animation_hash(obj):
+    """The runtime ID of the animation last imported on obj, from its file name"""
+    action = obj.animation_data.action if obj.animation_data else None
+    for value in (action.get("glacier_mjba") if action else None, obj.get("glacier_mjba")):
+        name = os.path.basename(str(value or "")).split(".")[0].upper()
+        if len(name) == 16 and all(c in "0123456789ABCDEF" for c in name):
+            return name
+    return None
+
+
+def _entity_reference(text):
+    text = (text or "").strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        return json.loads(text)
+    return text
+
+
+def new_sequence(context, path, name, collection=None):
+    """
+    Writes a new sequence named name to path (added to it, or a new .entity.json): every
+    camera of the collection becomes a camera moved by curves, every armature with an
+    imported animation and an actor entity plays it, and every timeline marker bound to a
+    camera is a camera cut. Returns (sequence id, warnings).
+    """
+    scene = context.scene
+    collection = collection or context.collection
+    objects = list(collection.all_objects)
+    fps = scene.render.fps / scene.render.fps_base
+    first, last = scene.frame_start, scene.frame_end
+    length = max(1, last - first)
+    duration = length / fps
+    origin = next(
+        (o for o in objects if o.type == "EMPTY" and o.name.endswith(" Origin")), None
+    )
+    origin_transform = None
+    if origin is not None:
+        rotation = [math.degrees(a) for a in origin.matrix_world.to_euler("XYZ")]
+        origin_transform = seq.transform(rotation, origin.matrix_world.translation)
+
+    if os.path.isfile(path):
+        document = seq.load(path)
+        pretty = seq.is_pretty(path)
+    else:
+        document = seq.new_document(name)
+        pretty = True
+    builder = seq.SequenceBuilder(document, name, duration, origin_transform)
+    warnings = []
+
+    def actor_space(obj):
+        # An actor parented to the origin moves with its keys from there; any other plays
+        # where it stands in the game
+        if origin is not None and obj.parent == origin:
+            return "CSPACE_SEQUENCE_ORIGIN"
+        return "CSPACE_CHARACTER_RELATIVE"
+
+    cameras = {}
+    for obj in objects:
+        if obj.type != "CAMERA" or (obj.parent is not None and obj.parent.type == "ARMATURE"):
+            continue
+        if FOV not in obj.keys():
+            setup_fov(obj, math.degrees(obj.data.angle_y))
+        action = obj.animation_data.action if obj.animation_data else None
+        if action is not None:
+            fov = _read_curve(obj, action, '["%s"]' % FOV, -1, first, length, 1.0)
+        else:
+            fov = [[0, obj[FOV], 0, 0, 0, 0, 0, obj[FOV]]]
+        curves = _object_curves(obj, first, length, origin)
+        cameras[obj.name] = builder.add_camera(obj.name, curves, fov)
+
+    for obj in objects:
+        if obj.type != "ARMATURE":
+            continue
+        target = _entity_reference(obj.get(ACTOR_TARGET))
+        resource = _animation_hash(obj)
+        if target is None:
+            continue
+        if not resource:
+            warnings.append(
+                '"%s": import its animation from an MJBA named by its hash (like '
+                "00908BF8682B6AB3.MJBA), so the sequence knows which animation to play" % obj.name
+            )
+            continue
+        builder.add_actor(obj.name, target, resource, True, actor_space(obj))
+
+    cuts = [
+        ((m.frame - first) / fps, cameras[m.camera.name])
+        for m in scene.timeline_markers
+        if m.camera is not None and m.camera.name in cameras
+    ]
+    if not cuts and cameras:
+        cuts = [(0.0, next(iter(cameras.values())))]
+        warnings.append("No camera markers: the first camera is shown the whole time")
+    builder.set_camera_cuts(cuts)
+    if not cameras:
+        warnings.append("The collection has no cameras")
+    seq.save(document, path, pretty)
+    return builder.id, warnings
