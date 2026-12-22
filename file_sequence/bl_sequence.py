@@ -25,6 +25,13 @@ EULER = ("m_CurveX", "m_CurveY", "m_CurveZ", "m_CurveRotX", "m_CurveRotY", "m_Cu
 EULER_PATHS = [("location", i) for i in range(3)] + [
     ("rotation_euler", i) for i in range(3)
 ]
+# Blender radians per degree of a sequence's Euler angles, and of a QuickEntity rotation. The game turns the other
+# way: its angles are Blender's XYZ Euler angles, negated.
+ROTATION_SCALE = -math.radians(1)
+
+
+def _scale(data_path):
+    return ROTATION_SCALE if data_path == "rotation_euler" else 1.0
 
 
 class SequenceError(Exception):
@@ -52,7 +59,7 @@ def smatrix(value):
     if not value:
         return Matrix()
     r, p = value.get("rotation", {}), value.get("position", {})
-    rotation = Euler([math.radians(r.get(a, 0)) for a in "xyz"], "XYZ").to_matrix()
+    rotation = Euler([r.get(a, 0) * ROTATION_SCALE for a in "xyz"], "XYZ").to_matrix()
     return Matrix.Translation([p.get(a, 0) for a in "xyz"]) @ rotation.to_4x4()
 
 
@@ -374,7 +381,7 @@ def import_sequence(context, path, sequence_id, folder, keep_lengths=True):
                 obj, "%s %s" % (group.name, item.entity.get("name", item.id))
             )
             for (data_path, index), name in zip(EULER_PATHS, EULER):
-                scale = math.radians(1) if data_path == "rotation_euler" else 1.0
+                scale = _scale(data_path)
                 data = (seq.prop(item.entity, name) or {}).get("data") or [
                     [0, 0, 0, 0, 0, 0, 0, 0]
                 ]
@@ -385,9 +392,8 @@ def import_sequence(context, path, sequence_id, folder, keep_lengths=True):
             action["glacier_euler"] = item.id
             action["glacier_keys"] = json.dumps(_curve_snapshot(obj, action))
             _place_strip(obj, action, start, length)
-            place(
-                obj, seq.prop(item.entity, "m_eCoordinateSpace", "CSPACE_OBJECT_TO_WORLD")
-            )
+            # The game moves an entity by curves in the world, whatever their coordinate space says.
+            place(obj, "CSPACE_OBJECT_TO_WORLD")
 
         # Field of view curves of cameras
         camera = (
@@ -569,9 +575,7 @@ def export_sequence(context, path):
                         for (data_path, index), name in zip(EULER_PATHS, EULER):
                             if not edited(data_path, index):
                                 continue
-                            scale = (
-                                math.radians(1) if data_path == "rotation_euler" else 1.0
-                            )
+                            scale = _scale(data_path)
                             curve = _read_curve(
                                 obj, action, data_path, index, first, span, scale
                             )
@@ -637,10 +641,38 @@ def export_sequence(context, path):
 
 
 ACTOR_TARGET = "glacier_actor_target"  # the entity an armature plays in a new sequence
+ACTOR_RETURN = "glacier_actor_return"  # whether it goes back to where it was afterwards
 
 
-def _object_curves(obj, first, length, origin):
-    """ZCurves of the location (meters) and rotation (degrees) of obj over the scene range"""
+def _world_curves(obj, scene, first, length):
+    """ZCurves of where obj is in the world at every frame of the scene range, straight from one frame to the next"""
+    frame = scene.frame_current
+    values = []
+    euler = None
+    try:
+        for f in range(first, first + length + 1):
+            scene.frame_set(f)
+            matrix = obj.matrix_world
+            euler = matrix.to_euler("XYZ", euler) if euler is not None else matrix.to_euler("XYZ")
+            values.append(list(matrix.translation) + [a / ROTATION_SCALE for a in euler])
+    finally:
+        scene.frame_set(frame)
+    curves = {}
+    for channel, name in enumerate(EULER):
+        keys = []
+        for i, row in enumerate(values):
+            slope = values[i + 1][channel] - row[channel] if i + 1 < len(values) else 0.0
+            keys.append((i / length, row[channel], slope, slope))
+        if all(abs(key[1] - keys[0][1]) < 1e-5 for key in keys):
+            keys = [(0.0, keys[0][1], 0.0, 0.0)]
+        curves[name] = seq.from_keys(keys)
+    return curves
+
+
+def _object_curves(obj, first, length, origin, scene=None):
+    """ZCurves of the location (meters) and rotation (degrees) of obj over the scene range, in the world: the game
+    leaves the sequence's origin out of curves. Keys relative to an origin that is not where the world's is are
+    turned into the world's: as they are when the origin is turned only about Z, else at every frame."""
     action = obj.animation_data.action if obj.animation_data else None
     if obj.rotation_mode != "XYZ":
         raise SequenceError(
@@ -649,7 +681,7 @@ def _object_curves(obj, first, length, origin):
         )
     curves = {}
     for (data_path, index), name in zip(EULER_PATHS, EULER):
-        scale = math.radians(1) if data_path == "rotation_euler" else 1.0
+        scale = _scale(data_path)
         if action is None:
             value = getattr(obj, data_path)[index] / scale
             curves[name] = [[0, value, 0, 0, 0, 0, 0, value]]
@@ -667,12 +699,62 @@ def _object_curves(obj, first, length, origin):
             '"%s": parent it with Object (Without Inverse), so its location is relative to '
             "the origin" % obj.name
         )
-    return curves
+    if origin is None or _is_identity(origin.matrix_world):
+        return curves
+    return _turned_curves(curves, origin.matrix_world) or (
+        _world_curves(obj, scene, first, length) if scene is not None else curves
+    )
+
+
+def _turned_curves(curves, origin):
+    """The curves, relative to an origin turned only about Z, in the world, with their keys as they are; None when
+    the origin is turned otherwise, or the X and Y curves have keys at different times"""
+    euler = origin.to_euler("XYZ")
+    if abs(euler.x) > 1e-6 or abs(euler.y) > 1e-6 or abs(origin.to_scale().length - 3 ** 0.5) > 1e-5:
+        return None
+    x, y = curves["m_CurveX"], curves["m_CurveY"]
+    if [k[0] for k in x] != [k[0] for k in y]:
+        return None
+    c, s = math.cos(euler.z), math.sin(euler.z)
+    t = origin.translation
+
+    def combine(a, wa, b=None, wb=0.0, offset=0.0):
+        # A key is [time, value, c5, c4, c3, c2, c1, c0]: all but the time is linear in the curve, and an offset
+        # adds to the value and c0.
+        keys = []
+        for i, ka in enumerate(a):
+            kb = b[i] if b is not None else [0.0] * len(ka)
+            key = [ka[0]] + [wa * va + wb * vb for va, vb in zip(ka[1:], kb[1:])]
+            key[1] += offset
+            key[7] += offset
+            keys.append(key)
+        return keys
+
+    turned = dict(curves)
+    turned["m_CurveX"] = combine(x, c, y, -s, t.x)
+    turned["m_CurveY"] = combine(x, s, y, c, t.y)
+    turned["m_CurveZ"] = combine(curves["m_CurveZ"], 1.0, offset=t.z)
+    turned["m_CurveRotZ"] = combine(curves["m_CurveRotZ"], 1.0, offset=euler.z / ROTATION_SCALE)
+    return turned
+
+
+def _is_identity(matrix):
+    return all(abs(matrix[i][j] - (i == j)) < 1e-6 for i in range(4) for j in range(4))
+
+
+def _actor_strip(obj):
+    """The NLA strip an actor of a new sequence plays, or None when its action is not in the NLA"""
+    data = obj.animation_data
+    if data is None or data.action is not None and not data.use_tweak_mode:
+        return None
+    strips = [s for t in data.nla_tracks if not t.mute for s in t.strips if s.action and not s.mute]
+    return min(strips, key=lambda s: s.frame_start) if strips else None
 
 
 def _animation_hash(obj):
     """The runtime ID of the animation last imported on obj, from its file name"""
-    action = obj.animation_data.action if obj.animation_data else None
+    strip = _actor_strip(obj)
+    action = strip.action if strip else obj.animation_data.action if obj.animation_data else None
     for value in (action.get("glacier_mjba") if action else None, obj.get("glacier_mjba")):
         name = os.path.basename(str(value or "")).split(".")[0].upper()
         if len(name) == 16 and all(c in "0123456789ABCDEF" for c in name):
@@ -689,12 +771,15 @@ def _entity_reference(text):
     return text
 
 
-def new_sequence(context, path, name, collection=None):
+def new_sequence(context, path, name, collection=None, letterbox_fade=0.0):
     """
     Writes a new sequence named name to path (added to it, or a new .entity.json): every
     camera of the collection becomes a camera moved by curves, every armature with an
     imported animation and an actor entity plays it, and every timeline marker bound to a
-    camera is a camera cut. Returns (sequence id, warnings).
+    camera is a camera cut. An actor plays for as long as its NLA strip, or the whole
+    sequence without one, and stands where its empty is if it is parented to one other
+    than the origin. letterbox_fade: the seconds the letterbox takes to fade out at the
+    end. Returns (sequence id, warnings).
     """
     scene = context.scene
     collection = collection or context.collection
@@ -708,7 +793,7 @@ def new_sequence(context, path, name, collection=None):
     )
     origin_transform = None
     if origin is not None:
-        rotation = [math.degrees(a) for a in origin.matrix_world.to_euler("XYZ")]
+        rotation = [a / ROTATION_SCALE for a in origin.matrix_world.to_euler("XYZ")]
         origin_transform = seq.transform(rotation, origin.matrix_world.translation)
 
     if os.path.isfile(path):
@@ -717,7 +802,9 @@ def new_sequence(context, path, name, collection=None):
     else:
         document = seq.new_document(name)
         pretty = True
-    builder = seq.SequenceBuilder(document, name, duration, origin_transform)
+    builder = seq.SequenceBuilder(
+        document, name, duration, origin_transform, letterbox_fade=letterbox_fade
+    )
     warnings = []
 
     def actor_space(obj):
@@ -738,8 +825,8 @@ def new_sequence(context, path, name, collection=None):
             fov = _read_curve(obj, action, '["%s"]' % FOV, -1, first, length, 1.0)
         else:
             fov = [[0, obj[FOV], 0, 0, 0, 0, 0, obj[FOV]]]
-        curves = _object_curves(obj, first, length, origin)
-        cameras[obj.name] = builder.add_camera(obj.name, curves, fov)
+        curves = _object_curves(obj, first, length, origin, scene)
+        cameras[obj.name] = builder.add_camera(obj.name, curves, fov, space="CSPACE_OBJECT_TO_WORLD")
 
     for obj in objects:
         if obj.type != "ARMATURE":
@@ -754,7 +841,27 @@ def new_sequence(context, path, name, collection=None):
                 "00908BF8682B6AB3.MJBA), so the sequence knows which animation to play" % obj.name
             )
             continue
-        builder.add_actor(obj.name, target, resource, True, actor_space(obj))
+        strip = _actor_strip(obj)
+        start, end = first, last
+        if strip is not None:
+            start = max(first, int(round(strip.frame_start)))
+            end = min(last, int(round(strip.frame_end)))
+            if end <= start:
+                warnings.append('"%s": its strip is outside the scene\'s frame range' % obj.name)
+                continue
+        # An empty of its own is the mark an actor is moved to
+        mark = obj.parent is not None and obj.parent.type == "EMPTY" and obj.parent != origin
+        builder.add_actor(
+            obj.name,
+            target,
+            resource,
+            True,
+            actor_space(obj),
+            (start - first) / fps,
+            (end - start) / fps,
+            _world_curves(obj, scene, start, end - start) if mark else None,
+            bool(obj.get(ACTOR_RETURN)),
+        )
 
     cuts = [
         ((m.frame - first) / fps, cameras[m.camera.name])

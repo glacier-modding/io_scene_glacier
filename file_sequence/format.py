@@ -20,8 +20,11 @@ A curve (ZCurve) is a list of keys [time 0..1 of the item, value, c5, c4, c3, c2
 until the next key, value = c5 u^5 + c4 u^4 + c3 u^3 + c2 u^2 + c1 u + c0, where u goes
 from 0 to 1.
 
-Euler angles are in degrees, applied X first, then Y, then Z (Blender's XYZ). Cameras
-look along -Z with Y up, like Blender cameras.
+Euler angles are in degrees, applied X first, then Y, then Z (Blender's XYZ), but turning
+the other way: the game's angles are Blender's negated. That holds for the curves and for
+QuickEntity rotations. Cameras look along -Z with Y up, like Blender cameras. Curves move
+an entity in the world, whatever their coordinate space says: the game leaves the
+sequence's origin out of them.
 
 This file doesn't depend on Blender.
 """
@@ -357,7 +360,7 @@ class SequenceBuilder:
     camera and actor. A sequence of the same name made before is replaced.
     """
 
-    def __init__(self, document, name, duration, origin=None, parent=None, letterbox=True):
+    def __init__(self, document, name, duration, origin=None, parent=None, letterbox=True, letterbox_fade=0.0):
         self.document = document
         self.entities = document["entities"]
         self.duration = duration
@@ -385,6 +388,9 @@ class SequenceBuilder:
                 "type": "ZSequenceEntity.ELetterBoxAspect",
                 "value": "LETTERBOXASPECT_CINEMASCOPE",
             }
+            if letterbox_fade > 0:
+                # The bars fade out, like at the end of the game's intros
+                properties["m_letterboxFadeOut"] = game_time(min(letterbox_fade, duration))
         self.id = self.add(name, self.origin, "zsequenceentity", properties)
         self.camera_track = self.add(
             "Active Camera Track", self.id, "zrenderdestinationtrack", {"m_aItems": references([])}
@@ -498,10 +504,12 @@ class SequenceBuilder:
         self._item("CurveItem", track, "zfloatcurvesource", start, duration, {"m_curve": curve(fov)})
         return camera
 
-    def add_actor(self, name, target, animation, root_motion=True, space="CSPACE_SEQUENCE_ORIGIN", start=0.0, duration=None):
+    def add_actor(self, name, target, animation, root_motion=True, space="CSPACE_SEQUENCE_ORIGIN", start=0.0, duration=None, curves=None, restore=False):
         """
         An entity of the scene (target: a local id or an external reference) that plays an
-        animation (MJBA runtime ID), with its root motion if root_motion
+        animation (MJBA runtime ID), with its root motion if root_motion. With curves (as for
+        add_camera) it is moved by those instead. restore: it goes back to where it was when
+        the animation ends.
         """
         duration = self.duration - start if duration is None else duration
         if isinstance(target, str) and target not in self.entities:
@@ -527,8 +535,14 @@ class SequenceBuilder:
             },
         )
         self._item("BoneResourceItem", track, "zmorphemebonesource", start, duration, {"m_animationResourceID": resource})
-        if root_motion:
-            track = self._track("MorphemeTrajectoryTrack", group, "zmorphemetrajectorytrack")
+        restored = {"m_bRestoreValueAfterEnd": {"type": "bool", "value": bool(restore)}}
+        if curves:
+            track = self._track("TrajectoryTrack", group, "ztrajectorytrack", restored)
+            properties = {k: curve(v) for k, v in curves.items()}
+            properties["m_eCoordinateSpace"] = {"type": "ECoordinateSpace", "value": "CSPACE_OBJECT_TO_WORLD"}
+            self._item("CurveTrajectoryItem", track, "zeulerangletrajectorysource", start, duration, properties)
+        elif root_motion:
+            track = self._track("MorphemeTrajectoryTrack", group, "zmorphemetrajectorytrack", restored)
             self._item(
                 "TrajectoryResourceItem",
                 track,

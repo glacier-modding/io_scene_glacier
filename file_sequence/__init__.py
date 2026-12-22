@@ -2,7 +2,7 @@ import json
 import os
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty
 from bpy.types import Operator, Panel
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
@@ -123,6 +123,14 @@ class ExportNewSequence(Operator, ExportHelper):
         description="The name of the sequence entity",
         default="SEQ_New",
     )
+    letterbox_fade: FloatProperty(
+        name="Letterbox Fade Out",
+        description="Seconds the black bars take to fade out at the end of the sequence. The "
+        "game's intros use 1.5; 0 removes them at once",
+        default=1.5,
+        min=0.0,
+        soft_max=5.0,
+    )
 
     def invoke(self, context, event):
         if self.sequence_name == "SEQ_New" and context.collection is not None:
@@ -133,6 +141,7 @@ class ExportNewSequence(Operator, ExportHelper):
     def draw(self, context):
         layout = self.layout
         layout.prop(self, "sequence_name")
+        layout.prop(self, "letterbox_fade")
         layout.label(text="From collection: %s" % context.collection.name)
 
     def execute(self, context):
@@ -140,7 +149,10 @@ class ExportNewSequence(Operator, ExportHelper):
 
         try:
             _, warnings = bl_sequence.new_sequence(
-                context, self.filepath, self.sequence_name.strip() or "SEQ_New"
+                context,
+                self.filepath,
+                self.sequence_name.strip() or "SEQ_New",
+                letterbox_fade=self.letterbox_fade,
             )
         except (bl_sequence.SequenceError, OSError, ValueError, KeyError) as error:
             self.report({"ERROR"}, str(error))
@@ -195,6 +207,7 @@ class GLACIER_OT_actor_target(Operator):
 
     def execute(self, context):
         context.object["glacier_actor_target"] = ""
+        context.object["glacier_actor_return"] = False
         return {"FINISHED"}
 
 
@@ -233,6 +246,8 @@ class GLACIER_PT_sequencePanel(Panel):
         if obj is not None and obj.type == "ARMATURE":
             if "glacier_actor_target" in obj.keys():
                 layout.prop(obj, '["glacier_actor_target"]', text="Actor Entity")
+                if "glacier_actor_return" in obj.keys():
+                    layout.prop(obj, '["glacier_actor_return"]', text="Return Afterwards")
             else:
                 layout.operator(GLACIER_OT_actor_target.bl_idname, icon="LINKED")
         if obj is not None and obj.type == "CAMERA":
