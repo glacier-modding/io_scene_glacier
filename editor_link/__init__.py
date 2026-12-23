@@ -8,7 +8,7 @@ from bpy.props import (
 )
 from bpy.types import Operator, Panel, PropertyGroup
 
-from . import link
+from . import link, shapes
 
 
 def _is_linked(context):
@@ -136,13 +136,15 @@ class SelectEntity(ConnectedOperator, Operator):
 
 
 class PushTransform(ConnectedOperator, Operator):
-    """Move the entity in the game to where the active object is, such as after the game was restarted"""
+    """Move the entity in the game to where the active object is, and give an outfit part the shape of its meshes,
+    such as after the game was restarted"""
 
     bl_idname = "glacier.editor_push"
     bl_label = "Send to Game"
 
     def execute(self, context):
         link.push(context.object)
+        link.push_shape(context.object, is_forced=True)
         return {"FINISHED"}
 
 
@@ -208,6 +210,8 @@ class GLACIER_PT_editorPanel(Panel):
         layout.label(text="Linked to: %s" % settings.name, icon="LINKED")
         if settings.is_outfit_part:
             self.draw_mesh(layout, settings.mesh)
+            if not any(shapes.is_from(obj, settings.mesh) for obj in shapes.meshes_of(context.object).values()):
+                layout.label(text="Import this PRIM to reshape it", icon="INFO")
             layout.label(text="Export the PRIM to keep the change", icon="INFO")
         else:
             layout.row().prop(settings, "space", expand=True)

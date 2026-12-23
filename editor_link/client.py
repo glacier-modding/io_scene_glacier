@@ -74,7 +74,8 @@ class EditorClient:
         else:
             header = bytes([0x80 | opcode, 0xFF]) + struct.pack(">Q", len(data))
         mask = os.urandom(4)
-        masked = bytes(byte ^ mask[i & 3] for i, byte in enumerate(data))
+        key = (mask * (len(data) // 4 + 1))[: len(data)]
+        masked = (int.from_bytes(data, "little") ^ int.from_bytes(key, "little")).to_bytes(len(data), "little")
         with self._lock:
             self._socket.sendall(header + mask + masked)
 

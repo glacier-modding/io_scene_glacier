@@ -1,16 +1,18 @@
-"""Keeps Blender's objects and the game's entities that are linked to them in the same place."""
+"""Keeps Blender's objects and the game's entities that are linked to them in the same place, and outfit parts in shape."""
 
 import queue
 
 import bpy
+import numpy as np
 
-from . import client, transforms
+from . import client, shapes, transforms
 
 INTERVAL = 0.1
 SELECTION_REQUEST = 1  # the message id of the request for what is selected already
 
 _client = None
 _synced = {}  # the matrix of each linked entity that both sides have, by key_of
+_shapes = {}  # the vertices of each mesh of a linked outfit part that the game has, by key_of and the mesh's number
 _pulls = set()  # the entities to take the transform of when the Editor tells about them
 
 selected = None  # the details of the entity that is selected in the game
@@ -40,6 +42,7 @@ def disconnect():
     _client = None
     selected = None
     _synced.clear()
+    _shapes.clear()
     _pulls.clear()
     if bpy.app.timers.is_registered(_update):
         bpy.app.timers.unregister(_update)
@@ -68,10 +71,12 @@ def link(obj, details):
     settings.mesh = part["mesh"] if part else ""
     settings.center = [part["center"][axis] for axis in "xyz"] if part else (0, 0, 0)
     _apply(obj, details)
+    push_shape(obj, is_forced=True)
 
 
 def unlink(obj):
     _synced.pop(key_of(obj.glacier_link), None)
+    _forget_shape(key_of(obj.glacier_link))
     obj.property_unset("glacier_link")
 
 
@@ -98,6 +103,42 @@ def push(obj):
         transform=transforms.from_matrix(matrix, _center_of(settings)),
         relative=_is_relative(settings),
     )
+
+
+def push_shape(obj, is_forced=False):
+    """
+    Gives the outfit part of @p obj the shape its meshes have in Blender, if that changed since the last time.
+    Unless @p is_forced, meshes that are seen for the first time are only remembered
+    """
+    settings = obj.glacier_link
+    if not settings.is_outfit_part:
+        return
+    to_part = obj.matrix_world.inverted_safe()
+    for number, mesh_obj in shapes.meshes_of(obj).items():
+        if not shapes.is_from(mesh_obj, settings.mesh):
+            continue
+        matrix = to_part @ mesh_obj.matrix_world
+        key = key_of(settings), number
+        positions = shapes.positions_of(mesh_obj)
+        old = _shapes.get(key)
+        if old is not None and not is_forced:
+            old_positions, old_matrix = old
+            if np.array_equal(positions, old_positions) and transforms.is_close(matrix, old_matrix):
+                continue
+        _shapes[key] = positions, matrix
+        if old is None and not is_forced:
+            continue
+        _send(
+            type="setOutfitPartVertices",
+            entity=selector_of(key_of(settings)),
+            primitive=number,
+            vertices=shapes.edited_vertices(mesh_obj, matrix),
+        )
+
+
+def _forget_shape(entity):
+    for key in [key for key in _shapes if key[0] == entity]:
+        del _shapes[key]
 
 
 def _is_relative(settings):
@@ -133,6 +174,7 @@ def _apply(obj, details):
     if transform is None:
         return
     obj.matrix_world = transforms.to_matrix(transform, _center_of(settings))
+    bpy.context.view_layer.update()  # for the matrices of the meshes under it
     _synced[key_of(settings)] = obj.matrix_world.copy()
 
 
@@ -196,6 +238,7 @@ def _update():
                 _synced[key] = matrix.copy()
             elif not transforms.is_close(matrix, _synced[key]):
                 push(obj)
+            push_shape(obj)
     if was_changed:
         _redraw()
     return INTERVAL
