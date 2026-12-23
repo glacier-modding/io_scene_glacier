@@ -16,6 +16,7 @@ from . import file_borg
 from . import file_sequence
 from . import file_mrtr
 from . import file_vtxd
+from . import editor_link
 
 
 from bpy.props import (
@@ -123,6 +124,7 @@ modules = [
     file_sequence,
     file_mrtr,
     file_vtxd,
+    editor_link,
 ]
 
 

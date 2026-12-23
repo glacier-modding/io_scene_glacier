@@ -30,6 +30,9 @@ The addon supports the following formats:
 | .vtxd         | VertexData                     |    Yes     |    Yes     |
  
 *Support for more formats or titles may be added in the future*
+
+With [ZHMModSDK](https://github.com/OrfeasZ/ZHMModSDK)'s Editor mod, objects can also be linked to entities of the running
+game, such as the parts of an outfit, so that moving one moves the other (*Glacier* tab > *Editor Connection*).
  
 ## Requirements
  - Blender **3.0.0** or above
