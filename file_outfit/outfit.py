@@ -17,8 +17,11 @@ from collections import namedtuple
 HASH = re.compile(r"[0-9A-Fa-f]{16}")
 PRIM_IN_FACTORY = re.compile(r"\[(assembly:/[^\[\]]*\.prim)\]", re.IGNORECASE)
 
-# prim: runtime ID. placement: from the outfit's root, a list of ("BONE", name) and ("TRANSFORM", SMatrix43 value)
-Part = namedtuple("Part", "name prim is_weighted placement")
+MATERIAL_FACTORY = re.compile(r"(\[assembly:/.*\.mi\])\.(pc_)?entitytype", re.IGNORECASE)
+
+# prim: runtime ID. placement: from the outfit's root, a list of ("BONE", name) and ("TRANSFORM", SMatrix43 value).
+# materials: what the outfit changes of the PRIM's materials, as {ID of the material: {property: value}}
+Part = namedtuple("Part", "name prim is_weighted placement materials")
 # An outfit that a wardrobe names: of the character (Actor, HeroA, Nude...), with the number of its variation
 Variation = namedtuple("Variation", "wardrobe character number resource")
 
@@ -101,6 +104,12 @@ class Template:
         return values
 
 
+def _material_id(factory):
+    """The ID of the material that an entity changes, or "" for other entities"""
+    match = MATERIAL_FACTORY.fullmatch(_path(factory))
+    return runtime_id(match.group(1) + ".pc_mi") if match else ""
+
+
 def _is_part_template(factory):
     """
     Whether the factory of an entity is a template that may have parts. An outfit also has instances of templates of
@@ -161,11 +170,17 @@ class Reader:
     def parts(self, template):
         """The parts of an outfit, and the ID of its bone rig ("" when it has none)"""
         parts, rigs = [], []
-        self._read(template, {}, [], parts, rigs, ())
+        self._read(template, {}, [], {}, parts, rigs, ())
         return parts, next((rig for rig in rigs if rig), "")
 
-    def _read(self, template, overrides, placement, parts, rigs, path):
+    def _read(self, template, overrides, placement, materials, parts, rigs, path):
         values = template.properties(overrides)
+        # A template has the entities of the materials it changes beside its meshes. The nearest to a mesh count
+        materials = dict(materials)
+        for entity, data in template.entities.items():
+            material = _material_id(data.get("factory"))
+            if material:
+                materials[material] = values[entity]
         # An instance that sets the parts names entities beside itself, so that none of the template's own are worn
         worn = values[template.root].get("m_aBodyParts") or None
         if worn:
@@ -199,11 +214,11 @@ class Reader:
                 inner = self._template(factory)
                 template_id = runtime_id(factory)
                 if inner and template_id not in [p[0] for p in path]:
-                    self._read(inner, own, place(entity), parts, rigs, path + ((template_id, name),))
+                    self._read(inner, own, place(entity), materials, parts, rigs, path + ((template_id, name),))
                     continue
             if own.get("m_pMeshResource"):
                 if not worn or entity in worn:
-                    parts.append(Part(name, runtime_id(own["m_pMeshResource"]), True, []))
+                    parts.append(Part(name, runtime_id(own["m_pMeshResource"]), True, [], materials))
                 continue
             # The outfit itself has a placeholder mesh here
             if "m_pBonesAndCollisionResource" in own:
@@ -213,7 +228,7 @@ class Reader:
                 in_factory = PRIM_IN_FACTORY.search(_path(factory))
                 prim = "[%s].pc_prim" % in_factory.group(1) if in_factory else None
             if prim:
-                parts.append(Part(name, runtime_id(prim), False, list(place(entity))))
+                parts.append(Part(name, runtime_id(prim), False, list(place(entity)), materials))
 
     def _is_weighted(self, factory, overrides, path):
         """Whether an instance of a template is a body part, which is only worn when the outfit's root lists it"""
@@ -222,7 +237,7 @@ class Reader:
         if not inner or template_id in [p[0] for p in path]:
             return False
         parts = []
-        self._read(inner, overrides, [], parts, [], path + ((template_id, ""),))
+        self._read(inner, overrides, [], {}, parts, [], path + ((template_id, ""),))
         return bool(parts) and all(part.is_weighted for part in parts)
 
 

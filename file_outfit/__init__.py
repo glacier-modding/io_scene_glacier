@@ -25,19 +25,29 @@ class GlacierPreferences(bpy.types.AddonPreferences):
         subtype="FILE_PATH",
     )
 
+    texture_tool: StringProperty(
+        name="HMTextureTools",
+        description="Path to HMTextureTools.exe, for the textures of outfits. "
+        "Leave empty to use the one beside rpkg-cli, as Simple Mod Framework has it",
+        subtype="FILE_PATH",
+    )
+
     def paths(self):
-        """The Runtime folder and rpkg-cli to use, "" for what isn't found"""
+        """The Runtime folder, rpkg-cli and HMTextureTools to use, "" for what isn't found"""
         from . import rpkg
 
         runtime = bpy.path.abspath(self.runtime) if self.runtime else rpkg.find_runtime()
-        return runtime, bpy.path.abspath(self.rpkg_cli) if self.rpkg_cli else rpkg.find_cli(runtime)
+        cli = bpy.path.abspath(self.rpkg_cli) if self.rpkg_cli else rpkg.find_cli(runtime)
+        tool = bpy.path.abspath(self.texture_tool) if self.texture_tool else ""
+        return runtime, cli, tool or rpkg.find_texture_tool(cli) or rpkg.find_texture_tool(rpkg.find_cli(runtime))
 
     def draw(self, context):
         layout = self.layout
         layout.label(text="To import outfits:")
         layout.prop(self, "runtime")
         layout.prop(self, "rpkg_cli")
-        for label, path in zip(("Runtime folder", "rpkg-cli"), self.paths()):
+        layout.prop(self, "texture_tool")
+        for label, path in zip(("Runtime folder", "rpkg-cli", "HMTextureTools"), self.paths()):
             exists = os.path.exists(path)
             layout.label(text="Using " + path if exists else label + " not found", icon="CHECKMARK" if exists else "ERROR")
 
@@ -66,6 +76,11 @@ class ImportOutfit(bpy.types.Operator, ImportHelper):
     variation: IntProperty(
         name="Variation", description="Which variation to import, of an outfit kit or a wardrobe", default=0, min=0
     )
+    textures: BoolProperty(
+        name="Textures",
+        description="Give the meshes materials with the game's textures, and the colors that the outfit gives them",
+        default=True,
+    )
     only_high: BoolProperty(
         name="Show Only High Detail",
         description="Hide the meshes of the lower levels of detail, and the cages of cloth",
@@ -73,14 +88,14 @@ class ImportOutfit(bpy.types.Operator, ImportHelper):
     )
 
     def execute(self, context):
-        from . import bl_import_outfit, outfit, rpkg
+        from . import bl_import_outfit, bl_materials, outfit, rpkg
 
-        runtime, cli = context.preferences.addons[ADDON].preferences.paths()
+        runtime, cli, texture_tool = context.preferences.addons[ADDON].preferences.paths()
         output = bpy.utils.user_resource("DATAFILES", path="io_scene_glacier", create=True)
-        failed, count = [], 0
-        context.window_manager.progress_begin(0, 3)
+        failed, imported, count = [], [], 0
+        context.window_manager.progress_begin(0, 4)
         try:
-            extractor = rpkg.Extractor(cli, runtime, output, self.filepath)
+            extractor = rpkg.Extractor(cli, runtime, output, self.filepath, texture_tool)
             outfits = bl_import_outfit.read(extractor, self.filepath, self.character, self.variation)
             context.window_manager.progress_update(1)
             if not any(parts for _, parts, _ in outfits):
@@ -89,10 +104,19 @@ class ImportOutfit(bpy.types.Operator, ImportHelper):
             files = extractor.resources(sorted(ids))
             context.window_manager.progress_update(2)
             for i, (name, parts, rig) in enumerate(outfits):
-                failed += bl_import_outfit.import_outfit(
+                missing, meshes = bl_import_outfit.import_outfit(
                     self, context, name, parts, rig, files, self.only_high, i * OUTFIT_SPACING
                 )
+                failed += missing
+                imported += meshes
                 count += len(parts)
+            context.window_manager.progress_update(3)
+            if self.textures and not os.path.isfile(texture_tool):
+                failed.append("the textures, as HMTextureTools.exe is not set in the preferences of the add-on")
+            elif self.textures:
+                missing = bl_materials.load(extractor, imported, files)
+                if missing:
+                    failed.append("%d textures" % missing)
         except (outfit.OutfitError, OSError) as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}

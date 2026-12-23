@@ -7,6 +7,7 @@ Simple Mod Framework read it as HASH.TYPE.meta.json.
 import json
 import os
 import re
+import struct
 
 # The flag of a reference the file can't load without (a MJBA's MRTR, a PRIM's BORG)
 FLAG_INSTALL_DEPENDENCY = "1F"
@@ -16,6 +17,25 @@ def resource_hash(path):
     """The hash of a file named like 00E71E841B0C2B05.MRTR, or None"""
     name = os.path.basename(path).split(".")[0]
     return name.upper() if re.fullmatch(r"[0-9a-fA-F]{16}", name) else None
+
+
+def read_references(path):
+    """The hashes, or IOI paths, of the references in the meta file of the file at path. Empty without a meta file"""
+    for extension in (".meta.json", ".meta.JSON"):
+        if os.path.isfile(path + extension):
+            with open(path + extension, encoding="utf-8-sig") as f:
+                return [reference["hash"] for reference in json.load(f).get("hash_reference_data", [])]
+    if not os.path.isfile(path + ".meta"):
+        return []
+    with open(path + ".meta", "rb") as f:
+        data = f.read()
+    # The header has the size of the table, which is a count with two flag bits, a flag byte each, and a hash each
+    if len(data) < 48 or not struct.unpack_from("<I", data, 24)[0]:
+        return []
+    count = struct.unpack_from("<I", data, 44)[0] & 0x3FFFFFFF
+    if len(data) < 48 + 9 * count:
+        return []
+    return ["%016X" % value for value in struct.unpack_from("<%dQ" % count, data, 48 + count)]
 
 
 def write_meta(path, resource_type, references=()):

@@ -84,7 +84,7 @@ def _import_part(operator, context, part, path, armature, rig_path, is_only_high
         collection.objects.link(obj)
         if is_rigged:
             obj.modifiers.new(name="Glacier Bonerig", type="ARMATURE").object = armature
-    return collection, origin, [
+    return collection, origin, meshes, [
         obj for obj in meshes
         if is_only_high and (not obj.data.prim_properties.lod[0] or obj.data.prim_properties.imported_cloth_particles)
     ]
@@ -93,9 +93,9 @@ def _import_part(operator, context, part, path, armature, rig_path, is_only_high
 def import_outfit(operator, context, name, parts, rig_id, files, is_only_high, offset=0):
     """
     Imports an outfit @p offset metres to the side, to have several beside each other. Returns the names of what could
-    not be imported
+    not be imported, and the (part, meshes) pairs of what was
     """
-    failed = []
+    failed, imported = [], []
     top = bpy.data.collections.new(name)
     context.scene.collection.children.link(top)
     armature, rig_path = None, files.get(rig_id, "")
@@ -112,7 +112,7 @@ def import_outfit(operator, context, name, parts, rig_id, files, is_only_high, o
             failed.append("%s (%s)" % (part.name, part.prim))
             continue
         try:
-            collection, origin, hidden = _import_part(
+            collection, origin, meshes, hidden = _import_part(
                 operator, context, part, files[part.prim], armature, rig_path, is_only_high
             )
         except Exception as error:  # one broken file should not keep the other parts from being imported
@@ -120,6 +120,7 @@ def import_outfit(operator, context, name, parts, rig_id, files, is_only_high, o
             failed.append("%s (%s)" % (part.name, part.prim))
             continue
         top.children.link(collection)
+        imported.append((part, meshes))
         bone, matrix = _placement(part.placement, armature)
         if armature:
             origin.parent = armature
@@ -130,4 +131,4 @@ def import_outfit(operator, context, name, parts, rig_id, files, is_only_high, o
         for obj in hidden:
             obj.hide_set(True)
     context.view_layer.update()
-    return failed
+    return failed, imported
