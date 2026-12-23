@@ -31,6 +31,10 @@ The addon supports the following formats:
  
 *Support for more formats or titles may be added in the future*
 
+A whole outfit can be imported at once from its entity JSON, onto one armature (*File > Import > Glacier Outfit*). This
+gets the meshes from the game with `rpkg-cli`, which comes with
+[RPKG Tool](https://github.com/glacier-modding/RPKG-Tool) and Simple Mod Framework.
+
 With [ZHMModSDK](https://github.com/OrfeasZ/ZHMModSDK)'s Editor mod, objects can also be linked to entities of the running
 game, such as the parts of an outfit, so that moving one moves the other, and reshaping an outfit part shows in the game
 (*Glacier* tab > *Editor Connection*).

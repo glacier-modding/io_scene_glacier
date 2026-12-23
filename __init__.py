@@ -16,6 +16,7 @@ from . import file_borg
 from . import file_sequence
 from . import file_mrtr
 from . import file_vtxd
+from . import file_outfit
 from . import editor_link
 
 
@@ -124,6 +125,7 @@ modules = [
     file_sequence,
     file_mrtr,
     file_vtxd,
+    file_outfit,
     editor_link,
 ]
 

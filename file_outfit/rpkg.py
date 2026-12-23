@@ -1,0 +1,144 @@
+"""Gets the files of the game with rpkg-cli, the command line version of RPKG Tool."""
+
+import hashlib
+import os
+import re
+import subprocess
+
+from .outfit import OutfitError
+
+GAMES = ("HITMAN 3", "HITMAN2", "HITMAN™", "HITMAN")
+RESOURCE_FILE = re.compile(r"([0-9A-F]{16})\.(PRIM|BORG)", re.IGNORECASE)
+TEMP_HASH = re.compile(r'"tempHash"\s*:\s*"([0-9A-Fa-f]{16})"')
+
+
+def _steam_libraries():
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+            steam = winreg.QueryValueEx(key, "SteamPath")[0]
+    except (ImportError, OSError):
+        return []
+    libraries = [steam]
+    try:
+        with open(os.path.join(steam, "steamapps", "libraryfolders.vdf"), encoding="utf-8") as file:
+            libraries += [p.replace("\\\\", "\\") for p in re.findall(r'"path"\s+"([^"]+)"', file.read())]
+    except OSError:
+        pass
+    return libraries
+
+
+def find_runtime():
+    """The Runtime folder of a HITMAN game that is installed with Steam, or \"\""""
+    for game in GAMES:
+        for library in _steam_libraries():
+            path = os.path.join(library, "steamapps", "common", game, "Runtime")
+            if os.path.isdir(path):
+                return os.path.normpath(path)
+    return ""
+
+
+def find_cli(runtime):
+    """The rpkg-cli that comes with Simple Mod Framework in the folder of the game, or \"\""""
+    path = os.path.join(os.path.dirname(runtime), "Simple Mod Framework", "Third-Party", "rpkg-cli.exe")
+    return path if runtime and os.path.isfile(path) else ""
+
+
+class Extractor:
+    """
+    Extracts to a folder in @p output, and uses what is there again until the game's packages change. Files of the mod
+    that the outfit's JSON at @p outfit_path is in are used in place of the game's
+    """
+
+    def __init__(self, cli, runtime, output, outfit_path):
+        if not os.path.isdir(runtime):
+            raise OutfitError("Set the Runtime folder of the game in the preferences of the add-on")
+        if not os.path.isfile(cli):
+            raise OutfitError("Set the path of rpkg-cli.exe, which comes with RPKG Tool, in the preferences of the add-on")
+        self.cli = cli
+        self.runtime = os.path.normpath(runtime)
+        key = hashlib.md5(os.path.normcase(self.runtime).encode("utf-8")).hexdigest()[:8]
+        self.output = os.path.join(output, key)
+        os.makedirs(self.output, exist_ok=True)
+        # The time of the folder changes when a package is added or removed
+        packages = [os.path.join(self.runtime, name) for name in os.listdir(self.runtime) if name.endswith(".rpkg")]
+        self.changed = max(os.path.getmtime(path) for path in packages + [self.runtime])
+        self.mod_templates, self.mod_files = _mod_files(outfit_path)
+
+    def templates(self, ids):
+        """The paths of the QuickEntity JSONs of templates, by ID. Those that don't exist are left out"""
+        return self._get(ids, "-extract_entity_to_qn", self.mod_templates, r"([0-9A-F]{16})\.entity\.json")
+
+    def resources(self, ids):
+        """The paths of the PRIMs and BORGs, by ID"""
+        return self._get(ids, "-extract_latest_hash", self.mod_files, RESOURCE_FILE.pattern)
+
+    def _get(self, ids, command, mod_files, pattern):
+        found = {i: mod_files[i] for i in ids if i in mod_files}
+        found.update(self._extracted([i for i in ids if i not in found], pattern))
+        wanted = [i for i in ids if i not in found]
+        # Windows limits how long a command can be
+        for start in range(0, len(wanted), 500):
+            self._run(command, wanted[start:start + 500])
+        found.update(self._extracted(wanted, pattern))
+        return found
+
+    def _extracted(self, ids, pattern):
+        """Files are in folders by package, so an ID can also have an older file, of a package that had it before"""
+        ids, newest = set(ids), {}
+        if not ids:
+            return {}
+        for folder, _, names in os.walk(self.output):
+            for name in names:
+                match = re.fullmatch(pattern, name, re.IGNORECASE)
+                if not match or match.group(1).upper() not in ids:
+                    continue
+                path = os.path.join(folder, name)
+                time = os.path.getmtime(path)
+                if time >= self.changed and time >= newest.get(match.group(1).upper(), (0,))[0]:
+                    newest[match.group(1).upper()] = time, path
+        return {resource: path for resource, (_, path) in newest.items()}
+
+    def _run(self, command, ids):
+        arguments = [self.cli, command, self.runtime, "-filter", ",".join(ids), "-output_path", self.output]
+        try:
+            subprocess.run(
+                arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=600, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise OutfitError("Could not run rpkg-cli: %s" % error) from error
+
+
+def _mod_files(outfit_path):
+    """
+    The entity JSONs and the PRIMs and BORGs of the mod that a file is in, by ID: those in Simple Mod Framework's content
+    folder that it is in, else those beside it
+    """
+    folder = os.path.dirname(os.path.abspath(outfit_path))
+    content = folder
+    while os.path.basename(content).lower() != "content":
+        parent = os.path.dirname(content)
+        if parent == content:
+            content = ""
+            break
+        content = parent
+    templates, files = {}, {}
+    for root, folders, names in os.walk(content or folder):
+        if not content:
+            folders.clear()
+        for name in names:
+            path = os.path.join(root, name)
+            resource = RESOURCE_FILE.fullmatch(name)
+            if resource:
+                files[resource.group(1).upper()] = path
+            elif name.lower().endswith(".entity.json"):
+                try:
+                    with open(path, encoding="utf-8-sig", errors="replace") as file:
+                        match = TEMP_HASH.search(file.read(1000))
+                except OSError:
+                    continue
+                if match:
+                    templates[match.group(1).upper()] = path
+    return templates, files

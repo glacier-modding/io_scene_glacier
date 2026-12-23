@@ -28,6 +28,26 @@ HEADER_FLAGS_LINKED = 0x7
 # The bone each vertex of a linked mesh follows, kept on import for meshes imported without a rig
 LINKED_BONE = "glacier_linked_bone"
 FRAME_TURN_EPSILON = 1e-6
+# Set on the empties that place the parts of an imported outfit, such as a watch on a wrist
+PART_ORIGIN = "glacier_part_origin"
+
+
+def get_mesh_matrix(blender_obj):
+    """
+    The transform that goes into the vertices of an object: where it is in the world, or, for a part of an imported
+    outfit, from the origin of the part, as the outfit is what places it
+    """
+    origin = blender_obj.parent
+    while origin is not None and not origin.get(PART_ORIGIN):
+        origin = origin.parent
+    if origin is None:
+        return blender_obj.matrix_world.copy()
+    matrix = mu.Matrix()
+    while blender_obj != origin:
+        # matrix_local is calculated from the world, so where the outfit is would change it by a rounding error
+        matrix = blender_obj.matrix_parent_inverse @ blender_obj.matrix_basis @ matrix
+        blender_obj = blender_obj.parent
+    return matrix
 
 
 def save_prim(
@@ -463,7 +483,7 @@ def save_prim_sub_mesh(
         ]
 
     # The object's transform goes into the vertices, and tangents and normals are calculated from those
-    matrix = blender_obj.matrix_world.copy()
+    matrix = get_mesh_matrix(blender_obj)
     imported_frames = get_imported_frames(mesh, matrix)
     locs = get_positions(mesh, matrix)
     if not is_identity(matrix):
@@ -1677,7 +1697,7 @@ def get_vertices_and_indices(blender_obj):
         mesh_owner = blender_obj.evaluated_get(depsgraph)
         mesh = mesh_owner.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
 
-    locs = get_positions(mesh, blender_obj.matrix_world.copy())
+    locs = get_positions(mesh, get_mesh_matrix(blender_obj))
 
     dot_fields = [("vertex_index", np.uint32)]
 
