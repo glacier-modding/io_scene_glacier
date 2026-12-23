@@ -14,7 +14,7 @@ class GlacierPreferences(bpy.types.AddonPreferences):
 
     runtime: StringProperty(
         name="Runtime Folder",
-        description="The Runtime folder of the HITMAN game to import outfits from. "
+        description="The Runtime folder of the HITMAN game to import outfits and behavior trees from. "
         "Leave empty to use the game that is installed with Steam",
         subtype="DIR_PATH",
     )

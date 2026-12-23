@@ -28,11 +28,16 @@ The addon supports the following formats:
 | .mrtr         | MorphemeRuntimeRig             |    Yes     |    Yes     |
 | .atmd         | Animation events               |    Yes     |    Yes     |
 | .vtxd         | VertexData                     |    Yes     |    Yes     |
+| .aibz         | AI behavior tree               |    Yes     |    Yes     |
  
 *Support for more formats or titles may be added in the future*
 
 A whole outfit can be imported at once from its entity JSON, onto one armature (*File > Import > Glacier Outfit*). This
 gets the meshes and textures from the game with `rpkg-cli` and `HMTextureTools`, which come with Simple Mod Framework.
+
+AI behavior trees, which decide what NPCs do, can be seen, edited and made in the *AI Behavior Tree* editor. Its *Behavior
+Tree* menu imports the trees of Hitman 3 from the game or from a file, exports them, and makes new ones: an empty one, a
+dog that follows 47, or a partner who fights beside him. It also copies the entities that give a tree to an NPC in a scene.
 
 With [ZHMModSDK](https://github.com/OrfeasZ/ZHMModSDK)'s Editor mod, objects can also be linked to entities of the running
 game, such as the parts of an outfit, so that moving one moves the other, and reshaping an outfit part shows in the game
@@ -56,3 +61,6 @@ game, such as the parts of an outfit, so that moving one moves the other, and re
  * [Khronos Group](https://github.com/KhronosGroup)
    * For making glTF-Blender-IO that was used as a reference addon.
    
+
+ * [Atampy25](https://github.com/atampy25)
+   * For [hitman-behavior](https://github.com/atampy25/hitman-behavior), which the fields of the steps and conditions of behavior trees are from.

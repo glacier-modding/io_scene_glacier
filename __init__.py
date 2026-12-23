@@ -17,6 +17,7 @@ from . import file_sequence
 from . import file_mrtr
 from . import file_vtxd
 from . import file_outfit
+from . import file_aibt
 from . import editor_link
 
 
@@ -126,6 +127,7 @@ modules = [
     file_mrtr,
     file_vtxd,
     file_outfit,
+    file_aibt,
     editor_link,
 ]
 

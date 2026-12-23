@@ -96,6 +96,10 @@ class Extractor:
         """The paths of the PRIMs and BORGs, by ID"""
         return self._get(ids, "-extract_latest_hash", self.mod_files, RESOURCE_FILE.pattern)
 
+    def behavior_trees(self, ids):
+        """The paths of compiled behavior trees (AIBZ), by ID"""
+        return self._get(ids, "-extract_latest_hash", {}, r"([0-9A-F]{16})\.AIBZ")
+
     def materials(self, ids):
         """The paths of the JSONs of materials, by ID"""
         return self._get(ids, "-extract_material_to_json", {}, r"([0-9A-F]{16})\.material\.json")
