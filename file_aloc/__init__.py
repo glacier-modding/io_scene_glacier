@@ -176,9 +176,13 @@ class ExportALOC(bpy.types.Operator, ExportHelper):
         keywords = self.as_keywords(
             ignore=("check_existing", "filter_glob", "export_collection")
         )
-        return bl_export_aloc.save_aloc(
-            collection, **keywords
-        )
+        try:
+            return bl_export_aloc.save_aloc(
+                collection, **keywords
+            )
+        except ValueError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
 
 class ExportLinkedCollision(Operator, ExportHelper):
     """Export the collision of a linked mesh that breaks into pieces: a convex hull of every
