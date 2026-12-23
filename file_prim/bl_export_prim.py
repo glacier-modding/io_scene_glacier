@@ -462,6 +462,13 @@ def save_prim_sub_mesh(
             for v in mesh.vertices
         ]
 
+    # The object's transform goes into the vertices, and tangents and normals are calculated from those
+    matrix = blender_obj.matrix_world.copy()
+    imported_frames = get_imported_frames(mesh, matrix)
+    locs = get_positions(mesh, matrix)
+    if not is_identity(matrix):
+        mesh.update()
+
     if blender_obj.data.uv_layers:
         uvmap = blender_obj.data.uv_layers.active.name
         mesh.calc_tangents(uvmap=uvmap)
@@ -470,10 +477,6 @@ def save_prim_sub_mesh(
             '"%s" is missing a UV map' % mesh.name, "Exporting error", "ERROR"
         )
         return None
-
-    imported_frames = get_imported_frames(mesh)
-
-    locs = get_positions(mesh, blender_obj.matrix_world.copy())
 
     dot_fields = [("vertex_index", np.uint32)]
     dot_fields += [("nx", np.float32), ("ny", np.float32), ("nz", np.float32)]
@@ -590,7 +593,8 @@ def save_prim_sub_mesh(
     positions[:, 2] = locs[blender_idxs, 2]
     positions[:, 3] = locs[blender_idxs, 3]
 
-    prim_mesh.imported_keys = get_imported_keys(mesh, blender_idxs, positions)
+    prim_mesh.imported_keys = get_imported_keys(mesh, blender_idxs, positions, matrix)
+    prim_mesh.object_matrix = np.array(matrix)
 
     normals = np.empty((len(prim_dots), 4), dtype=np.float32)
     normals[:, 0] = prim_dots["nx"]
@@ -1056,16 +1060,19 @@ def header_property_flags(collection, prim_meshes):
     return flags
 
 
-def get_imported_keys(mesh, blender_idxs, positions):
+def get_imported_keys(mesh, blender_idxs, positions, matrix):
     """
-    The imported PRIM vertex (1-based) of every exported vertex, and whether it moved since import.
-    None when the mesh was not imported
+    The imported PRIM vertex (1-based) of every exported vertex, and whether it moved since import,
+    other than with its whole object. None when the mesh was not imported
     """
     names = (IMPORTED_VERTEX_INDEX, IMPORTED_POSITION)
     if any(name not in mesh.attributes or mesh.attributes[name].domain != "POINT" for name in names):
         return None
     keys = read_imported_indices(mesh)[blender_idxs]
     imported = read_vertex_attribute(mesh, IMPORTED_POSITION, "vector", 3, np.float32)[blender_idxs]
+    if not is_identity(matrix):
+        to_world = np.array(matrix)
+        imported = imported @ to_world[:3, :3].T + to_world[:3, 3]
     moved = np.abs(imported - positions[:, :3]).max(axis=1) > 1e-5
     return keys, moved
 
@@ -1085,8 +1092,15 @@ def read_vertex_attribute(mesh, name, field, width, dtype):
     return values.reshape(len(mesh.vertices), width) if width > 1 else values
 
 
-def get_imported_frames(mesh):
-    """Imported (has_frame, normals, tangents, bitangents) per vertex, rotated where the surface turned"""
+def is_identity(matrix):
+    return np.abs(np.array(matrix) - np.eye(4)).max() < 1e-6
+
+
+def get_imported_frames(mesh, matrix):
+    """
+    Imported (has_frame, normals, tangents, bitangents) per vertex, rotated where the surface turned and
+    by the object's transform. The mesh is still without that transform
+    """
     names = (IMPORTED_VERTEX_INDEX, IMPORTED_POSITION) + IMPORTED_FRAME
     if any(name not in mesh.attributes or mesh.attributes[name].domain != "POINT" for name in names):
         return None
@@ -1116,6 +1130,15 @@ def get_imported_frames(mesh):
         rotations = rotations_between(before[turned], after[turned])
         for frame in frames:
             frame[turned] = np.clip(np.einsum("nij,nj->ni", rotations, frame[turned]), -1, 1)
+
+    if not is_identity(matrix):
+        linear = np.array(matrix)[:3, :3]
+        # normals stay perpendicular to the surface under uneven scale, tangents stay along it
+        across = np.linalg.inv(linear).T if abs(np.linalg.det(linear)) > 1e-12 else linear
+        for i, turn in enumerate((across, linear, linear)):
+            frame = frames[i] @ turn.T
+            length = np.linalg.norm(frame, axis=1, keepdims=True)
+            frames[i] = frame / np.where(length > 0, length, 1)
 
     return (has_frame, *frames)
 
@@ -1525,6 +1548,9 @@ def save_follower(prim_obj, source, followed, cages):
     if keys is None:
         keys = (np.zeros(len(vertices), dtype=np.int32), np.ones(len(vertices), dtype=bool))
     keys, moved = keys
+    # a mesh that was moved as an object still fits its cages only if they moved with it
+    if any(np.abs(cage.prim_obj.sub_mesh.object_matrix - sub_mesh.object_matrix).max() > 1e-5 for cage in followed):
+        moved = np.ones_like(moved)
 
     extras = default_cloth_extras(points, keys, imported)
     records = [None] * len(vertices)
