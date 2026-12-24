@@ -62,16 +62,23 @@ def _finish(operator, context, target):
 def import_file(path):
     with open(path, "rb") as file:
         data = file.read()
-    if path.lower().endswith(".json"):
+    name = os.path.basename(path).split(".")[0]
+    if path.lower().endswith(".txt"):
         try:
-            tree = library.read(data.decode("utf-8-sig"))
+            resource, tree = library.read(data.decode("utf-8-sig"))
         except UnicodeDecodeError:
-            raise format.AibtError("This is not a JSON file") from None
-        return new_node_tree(os.path.basename(path).partition(".")[0], tree)
-    tree = format.read(data)
-    resource = os.path.basename(path).split(".")[0].upper()
-    ioi_path = _known_path(resource)
-    name = ioi_path.rpartition("/")[2].partition(".")[0] or resource
+            raise format.AibtError("This is not a text file") from None
+        if resource.startswith("["):
+            ioi_path = resource[: resource.rfind("]") + 1]
+            resource = format.resource_id(ioi_path + ".pc_aibz")
+        else:
+            resource = resource.upper()
+            ioi_path = _known_path(resource)
+    else:
+        tree = format.read(data)
+        resource = name.upper()
+        ioi_path = _known_path(resource)
+        name = ioi_path.rpartition("/")[2].partition(".")[0] or resource
     target = new_node_tree(name, tree)
     target.path, target.resource = ioi_path, resource
     return target
@@ -94,14 +101,14 @@ class AIBT_OT_new_tree(bpy.types.Operator):
 
 
 class ImportAIBT(bpy.types.Operator, ImportHelper):
-    """Import a behavior tree of HITMAN 3, or one as the JSON of hitman-behavior and Simple Mod Framework 3"""
+    """Import a behavior tree of HITMAN 3, or a behavior.txt of Simple Mod Framework 3 and GlacierKit"""
 
     bl_idname = "import_scene.glacier_aibt"
     bl_label = "Import Behavior Tree"
     bl_options = {"REGISTER", "UNDO"}
     filename_ext = ".AIBZ"
 
-    filter_glob: StringProperty(default="*.AIBZ;*.json", options={"HIDDEN"})
+    filter_glob: StringProperty(default="*.AIBZ;*.txt", options={"HIDDEN"})
 
     def execute(self, context):
         try:
@@ -237,14 +244,14 @@ class ExportAIBT(bpy.types.Operator, ExportHelper):
         return {"FINISHED"}
 
 
-class ExportAIBTJson(bpy.types.Operator, ExportHelper):
-    """Export the behavior tree of the node editor as the JSON of hitman-behavior, for Simple Mod Framework 3"""
+class ExportAIBTText(bpy.types.Operator, ExportHelper):
+    """Export the behavior tree of the node editor as a behavior.txt, for Simple Mod Framework 3 and GlacierKit"""
 
-    bl_idname = "export_scene.glacier_aibt_json"
-    bl_label = "Export Behavior Tree JSON"
-    filename_ext = ".json"
+    bl_idname = "export_scene.glacier_aibt_text"
+    bl_label = "Export Behavior Tree Text"
+    filename_ext = ".behavior.txt"
 
-    filter_glob: StringProperty(default="*.json", options={"HIDDEN"})
+    filter_glob: StringProperty(default="*.behavior.txt", options={"HIDDEN"})
 
     @classmethod
     def poll(cls, context):
@@ -253,9 +260,18 @@ class ExportAIBTJson(bpy.types.Operator, ExportHelper):
     def invoke(self, context, event):
         tree = _shown(context)
         name = tree.ioi_path().rpartition("/")[2].partition(".")[0] or tree.resource or tree.name
-        self.filepath = os.path.join(os.path.dirname(self.filepath), name + ".json")
+        self.filepath = os.path.join(os.path.dirname(self.filepath), name + self.filename_ext)
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
+
+    def check(self, context):
+        # That of Blender only knows extensions with one dot
+        folder, name = os.path.split(self.filepath)
+        path = os.path.join(folder, name.partition(".")[0] + self.filename_ext)
+        changed = bool(name) and path != self.filepath
+        if changed:
+            self.filepath = path
+        return changed
 
     def execute(self, context):
         source = _shown(context)
@@ -263,8 +279,13 @@ class ExportAIBTJson(bpy.types.Operator, ExportHelper):
         if error:
             self.report({"ERROR"}, error)
             return {"CANCELLED"}
+        path = source.ioi_path()
+        resource = path + ".pc_aibz" if path else source.resource
+        if not resource:
+            self.report({"ERROR"}, "Set the path of the tree in the sidebar first")
+            return {"CANCELLED"}
         try:
-            text = library.write(convert.from_nodes(source)[0])
+            text = library.write(convert.from_nodes(source)[0], resource)
             with open(self.filepath, "w", encoding="utf-8", newline="\n") as file:
                 file.write(text)
         except (format.AibtError, OSError) as error:
@@ -400,16 +421,16 @@ def entities(path, name, references):
     }
 
 
-classes = [AIBT_OT_new_tree, ImportAIBT, AIBT_OT_import_game, ExportAIBT, ExportAIBTJson, AIBT_OT_copy_entities]
+classes = [AIBT_OT_new_tree, ImportAIBT, AIBT_OT_import_game, ExportAIBT, ExportAIBTText, AIBT_OT_copy_entities]
 
 
 def menu_func_import(self, context):
-    self.layout.operator(ImportAIBT.bl_idname, text="Glacier Behavior Tree (.aibz/.json)")
+    self.layout.operator(ImportAIBT.bl_idname, text="Glacier Behavior Tree (.aibz/.behavior.txt)")
 
 
 def menu_func_export(self, context):
     self.layout.operator(ExportAIBT.bl_idname, text="Glacier Behavior Tree (.aibz)")
-    self.layout.operator(ExportAIBTJson.bl_idname, text="Glacier Behavior Tree (.json)")
+    self.layout.operator(ExportAIBTText.bl_idname, text="Glacier Behavior Tree (.behavior.txt)")
 
 
 def register():

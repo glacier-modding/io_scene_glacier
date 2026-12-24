@@ -1,18 +1,21 @@
 """
-Reads and writes behavior trees as the JSON of https://github.com/atampy25/hitman-behavior, which version 3 of Simple Mod
-Framework takes, without Blender
+Reads and writes behavior trees as the text of https://github.com/atampy25/hitman-behavior, without Blender. Version 3 of
+Simple Mod Framework takes it as a behavior.txt file, and GlacierKit extracts it: the path or hash of the tree, a line with
+---, and a line for every scope and step.
 """
 
-import json
+import math
+import re
 import struct
 
 from . import enums, format
 from .format import ABORT, CONTEXT, DYNAMIC, NOT, SCENE, AibtError
 
 WEAK = 4
-VARIABLES = {SCENE: "SceneReference", CONTEXT: "Contextual", DYNAMIC: "Dynamic"}
+VARIABLES = {SCENE: "ref", CONTEXT: "var", DYNAMIC: "dynamic"}
+SEPARATOR = "---"
 
-# What it has before the names of enums. That of a sound is only there for the first
+# What the game has before the names of enums. The text only has that of a situation, and can be read with that of others
 _PREFIXES = {
     "EVENTS": "AIET_",
     "SHARED_EVENTS": "AISET_",
@@ -171,19 +174,19 @@ _CONDITION_FIELDS = {
 }
 
 
-def _camel(name):
-    first, *others = name.split("_")
-    return first + "".join(word.capitalize() for word in others)
-
-
 def _enum(kind):
-    """The names of an enum there by value. A speed is a number"""
+    """The names of an enum in the text by value. A speed is a number"""
     if kind not in _PREFIXES and kind != "SOUNDS":
         return None
     names = {}
     for value, name in getattr(enums, kind).items():
-        prefix = _PREFIXES[kind] if kind != "SOUNDS" else "_" if value == 0 else ""
-        names[value] = prefix + name
+        if kind == "SITUATIONS":
+            name = _PREFIXES[kind] + name
+        elif kind == "SOUNDS":
+            name = "_" + name if value == 0 else name
+        elif name.isupper():
+            name = "".join(word.capitalize() for word in name.split("_"))
+        names[value] = name
     return names
 
 
@@ -197,8 +200,28 @@ def _short(value):
 
 
 def _fields(spec, others):
-    names = others[spec.name].split() if spec.name in others else [_camel(name) for name, _, _ in spec.fields]
+    """The name in the text, the name here and the kind of every field"""
+    names = [name for name, _, _ in spec.fields]
+    if spec.name in others:
+        names = [
+            re.sub("[A-Z]|(?<=y)2", lambda match: "_" + match[0].lower(), name) for name in others[spec.name].split()
+        ]
     return [(there, name, kind) for there, (name, kind, _) in zip(names, spec.fields)]
+
+
+def _split(text):
+    """What is between the commas that aren't in quotes or braces"""
+    parts, start, depth, quoted = [], 0, 0, False
+    for i, char in enumerate(text):
+        if char == '"':
+            quoted = not quoted
+        elif not quoted:
+            depth += (char == "{") - (char == "}")
+            if char == "," and depth == 0:
+                parts.append(text[start:i])
+                start = i + 1
+    parts.append(text[start:])
+    return [part.strip() for part in parts if part.strip()]
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -206,66 +229,84 @@ def _fields(spec, others):
 # ----------------------------------------------------------------------------------------------------------------------
 
 
+def _checked(value, bad):
+    """The text has no way to escape anything"""
+    if bad:
+        raise AibtError("The text of a behavior tree can't have this name or comment: %s" % value)
+    return value
+
+
 def _variable(tree, variable):
     kind, index = variable
     if kind not in VARIABLES:
-        return {"type": "None"}
-    names = {SCENE: tree.references, DYNAMIC: format.DYNAMIC_NAMES}.get(kind)
-    return {"type": VARIABLES[kind], "value": names[index] if names else index}
+        return "null"
+    if kind == SCENE:
+        name = tree.references[index]
+        index = _checked(name, name != name.strip() or not name or re.search(r'[,{}"\r\n]| -> ', name))
+    elif kind == DYNAMIC:
+        index = format.DYNAMIC_NAMES[index]
+    return "%s %s" % (VARIABLES[kind], index)
 
 
-def _data(tree, spec, others, values):
-    data = {}
-    for there, name, kind in _fields(spec, others):
-        value = values[name]
-        if kind == "var":
-            value = _variable(tree, value)
-        elif kind == "float":
-            # As few digits as give the same 32 bits
-            value = _short(value)
-        elif kind == "bool":
-            value = int(value)
-        elif kind != "str":
-            names = _enum(kind)
-            if names is not None:
-                if value not in names:
-                    raise AibtError("%s has a value that the JSON has no name for: %d" % (spec.name, value))
-                value = names[value]
-        data[there] = value
-    return {"type": spec.name, "data": data or None}
+def _value(tree, spec, kind, value):
+    if kind == "var":
+        return _variable(tree, value)
+    if kind == "str":
+        text = '"%s"' % value
+        return _checked(text, re.search(r"[\r\n]", value) or _split("%s, b" % text) != [text, "b"])
+    if kind == "float":
+        if not math.isfinite(value):
+            raise AibtError("%s has a number that the text can't have: %s" % (spec.name, value))
+        return repr(_short(value))
+    names = _enum(kind)
+    if names is None:
+        return str(int(value))
+    if value not in names:
+        raise AibtError("%s has a value that the text has no name for: %d" % (spec.name, value))
+    return names[value]
+
+
+def _item(tree, spec, others, values):
+    fields = ["%s: %s" % (there, _value(tree, spec, kind, values[name])) for there, name, kind in _fields(spec, others)]
+    return spec.name + (" { %s }" % ", ".join(fields) if fields else "")
 
 
 def _condition(tree, condition):
-    out = {name: True for name, bit in (("not", NOT), ("abort", ABORT), ("weak", WEAK)) if condition.modifiers & bit}
+    out = "".join(
+        word for word, bit in (("WEAK ", WEAK), ("ABORT ", ABORT), ("NOT ", NOT)) if condition.modifiers & bit
+    )
+    item = _item(tree, format.CONDITIONS[condition.type], _CONDITION_FIELDS, condition.values)
+    out += _checked(item, " -> " in item)
     if condition.assign != format.NO_VARIABLE:
-        out["assignTo"] = _variable(tree, condition.assign)
-    out.update(_data(tree, format.CONDITIONS[condition.type], _CONDITION_FIELDS, condition.values))
+        out += " -> " + _variable(tree, condition.assign)
     return out
 
 
 def _step(tree, step):
     if step.type == format.MATCH:
-        return {"type": "Match", "data": step.values["name"]}
-    return {"type": "Behavior", "data": _data(tree, format.STEPS[step.type], _STEP_FIELDS, step.values)}
+        name = step.values["name"]
+        return "MATCH " + _checked(name, name != name.strip() or not name or re.search(r"[\r\n]", name))
+    return "BEHAVIOR " + _item(tree, format.STEPS[step.type], _STEP_FIELDS, step.values)
 
 
-def write(tree):
+def write(tree, resource):
+    """resource is the path or hash of the tree"""
     format.check(tree)
-    root = None
-    stack = [(tree.root, None)]
+    lines = [resource, SEPARATOR]
+    stack = [(tree.root, 0)]
     while stack:
-        scope, parent = stack.pop()
-        out = {"conditions": [_condition(tree, c) for c in scope.conditions], "behaviors": []}
-        if parent is None:
-            # The end of the tree, which is always the root in those of the game
-            root = {"isEnd": True, **out}
-            out = root
-        else:
-            parent.append({"type": "Scope", "data": out})
-        steps = [_step(tree, step) for step in scope.steps]
-        out["behaviors"] += steps if len(steps) < 2 else [{"type": "Sequence", "data": steps}]
-        stack.extend((child, out["behaviors"]) for child in reversed(scope.scopes))
-    return json.dumps({"root": root}, indent="\t", ensure_ascii=False)
+        scope, depth = stack.pop()
+        # The end of the tree, which is always the root in those of the game
+        name = "SCOPE" if depth else "SCOPE END"
+        conditions = ", ".join(_condition(tree, condition) for condition in scope.conditions)
+        lines.append("\t" * depth + name + (" " + conditions if conditions else ""))
+        depth += 1
+        in_sequence = len(scope.steps) > 1
+        if in_sequence:
+            lines.append("\t" * depth + "SEQUENCE")
+        lines += ["\t" * (depth + in_sequence) + _step(tree, step) for step in scope.steps]
+        stack.extend((child, depth) for child in reversed(scope.scopes))
+    return "\n".join(lines) + "\n"
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -277,80 +318,135 @@ class _Reader:
     def __init__(self):
         self.references = []
 
-    def variable(self, value):
-        kind = next((kind for kind, name in VARIABLES.items() if name == value["type"]), None)
-        if kind is None:
-            if value["type"] != "None":
-                raise AibtError("There is no variable of the type %s" % value["type"])
+    def variable(self, text):
+        if text == "null":
             return format.NO_VARIABLE
-        index = value["value"]
-        if kind == SCENE:
+        word, _, index = text.partition(" ")
+        kind = next((kind for kind, name in VARIABLES.items() if name == word), None)
+        if kind == SCENE and index:
             if index not in self.references:
                 self.references.append(index)
-            index = self.references.index(index)
-        elif kind == DYNAMIC:
-            index = format.DYNAMIC_NAMES.index(index)
-        return kind, index
+            return kind, self.references.index(index)
+        if kind == DYNAMIC and index in format.DYNAMIC_NAMES:
+            return kind, format.DYNAMIC_NAMES.index(index)
+        if kind == CONTEXT and index.isdecimal():
+            return kind, int(index)
+        raise AibtError("There is no variable %s" % text)
 
-    def values(self, spec, others, data):
+    def value(self, kind, text):
+        if kind == "var":
+            return self.variable(text)
+        if kind == "str":
+            if len(text) < 2 or text[0] != '"' or text[-1] != '"':
+                raise AibtError("%s has to be in quotes" % text)
+            return text[1:-1]
+        names = _enum(kind) if kind not in format.SIZES else None
+        if names is not None:
+            text = text.removeprefix(_PREFIXES.get(kind, "")) if kind != "SITUATIONS" else text
+            value = next(
+                (number for number, name in names.items() if text in (name, getattr(enums, kind)[number])), None
+            )
+            if value is None:
+                raise AibtError("There is no value %s" % text)
+            return value
+        try:
+            return float(text) if kind == "float" else int(text)
+        except ValueError:
+            raise AibtError("%s is not a number" % text) from None
+
+    def item(self, kind, ids, specs, others, text):
+        name, _, fields = text.partition(" {")
+        if name not in ids:
+            raise AibtError("%s is not supported" % name)
+        if fields and not fields.endswith("}"):
+            raise AibtError("%s has no } at its end" % name)
+        found = {}
+        for field in _split(fields[:-1]):
+            key, colon, value = field.partition(": ")
+            if not colon:
+                raise AibtError("%s has no value for %s" % (name, field))
+            # Either as and_unhandled or as andUnhandled
+            found[key.replace("_", "").lower()] = value.strip()
         values = {}
-        for there, name, kind in _fields(spec, others):
-            value = data[there]
-            names = _enum(kind) if kind not in format.SIZES else None
-            if kind == "var":
-                value = self.variable(value)
-            elif names is not None:
-                value = next((number for number, name in names.items() if name == value), None)
-                if value is None:
-                    raise AibtError("%s can't have the value %s" % (spec.name, data[there]))
-            values[name] = value if kind != "float" else float(value)
-        return values
+        for there, here, field_kind in _fields(specs[ids[name]], others):
+            value = found.pop(there.replace("_", ""), None)
+            if value is None:
+                raise AibtError("%s has no %s" % (name, there))
+            values[here] = self.value(field_kind, value)
+        if found:
+            raise AibtError("%s can't have %s" % (name, ", ".join(found)))
+        return kind(ids[name], values)
 
-    def item(self, kind, ids, specs, others, item):
-        if item["type"] not in ids:
-            raise AibtError("%s is not supported" % item["type"])
-        type = ids[item["type"]]
-        return kind(type, self.values(specs[type], others, item.get("data") or {}))
-
-    def condition(self, item):
-        ids = format.CONDITION_IDS
-        condition = self.item(format.Condition, ids, format.CONDITIONS, _CONDITION_FIELDS, item)
-        condition.modifiers = sum(
-            bit for name, bit in (("not", NOT), ("abort", ABORT), ("weak", WEAK)) if item.get(name)
+    def condition(self, text):
+        modifiers = 0
+        for word, bit in (("WEAK ", WEAK), ("ABORT ", ABORT), ("NOT ", NOT)):
+            if text.startswith(word):
+                modifiers |= bit
+                text = text[len(word) :]
+        text, _, assign = text.partition(" -> ")
+        condition = self.item(
+            format.Condition, format.CONDITION_IDS, format.CONDITIONS, _CONDITION_FIELDS, text.strip()
         )
-        condition.assign = self.variable(item.get("assignTo") or {"type": "None"})
+        condition.modifiers = modifiers
+        condition.assign = self.variable(assign.strip()) if assign else format.NO_VARIABLE
         return condition
 
-    def step(self, item):
-        if item["type"] == "Match":
-            return format.Step(format.MATCH, {"name": item["data"]})
-        if item["type"] != "Behavior":
-            raise AibtError("A sequence can only have behaviors")
-        return self.item(format.Step, format.STEP_IDS, format.STEPS, _STEP_FIELDS, item["data"])
+    def line(self, text, parent):
+        """Adds a line to the scope of its parent, and returns what the lines below it go in: a scope, and if in a sequence"""
+        scope, in_sequence = parent
+        word, _, rest = text.partition(" ")
+        if word == "SCOPE":
+            if in_sequence:
+                raise AibtError("A sequence can only have behaviors")
+            rest = rest.strip()
+            if rest == "END" or rest.startswith("END "):
+                rest = rest[3:]
+            child = format.Scope([self.condition(condition) for condition in _split(rest)])
+            scope.scopes.append(child)
+            return child, False
+        if word == "SEQUENCE" and not rest and not in_sequence:
+            return scope, True
+        if word == "MATCH" and rest:
+            scope.steps.append(format.Step(format.MATCH, {"name": rest.strip()}))
+        elif word == "BEHAVIOR" and rest:
+            scope.steps.append(self.item(format.Step, format.STEP_IDS, format.STEPS, _STEP_FIELDS, rest.strip()))
+        else:
+            raise AibtError("There can't be %s here" % text)
+        return None
 
-    def tree(self, data):
-        root = format.Scope()
-        stack = [(root, data["root"])]
-        while stack:
-            scope, item = stack.pop()
-            scope.conditions = [self.condition(condition) for condition in item["conditions"]]
-            children = []
-            for node in item["behaviors"]:
-                if node["type"] == "Scope":
-                    scope.scopes.append(format.Scope())
-                    children.append((scope.scopes[-1], node["data"]))
-                elif node["type"] == "Sequence":
-                    scope.steps += [self.step(step) for step in node["data"]]
-                else:
-                    scope.steps.append(self.step(node))
-            stack.extend(reversed(children))
-        return format.Tree(root, self.references)
+    def tree(self, text, first):
+        top = format.Scope()
+        stack = [(-1, (top, False))]
+        for number, line in enumerate(text.splitlines(), first):
+            content = line.strip()
+            if not content or content.startswith("//"):
+                continue
+            indent = len(line) - len(line.lstrip("\t"))
+            try:
+                if line.startswith(" "):
+                    raise AibtError("Lines have to start with tabs, not spaces")
+                while stack[-1][0] >= indent:
+                    stack.pop()
+                parent = stack[-1][1]
+                if parent is None:
+                    raise AibtError("Nothing can be below a behavior")
+                if parent[0] is top and (top.scopes or not content.startswith("SCOPE")):
+                    raise AibtError("There has to be one SCOPE with all the others in it")
+                stack.append((indent, self.line(content, parent)))
+            except AibtError as error:
+                raise AibtError("Line %d: %s" % (number, error)) from None
+        if not top.scopes:
+            raise AibtError("This is not the text of a behavior tree")
+        return format.Tree(top.scopes[0], self.references)
 
 
 def read(text):
-    try:
-        tree = _Reader().tree(json.loads(text))
-    except (ValueError, KeyError, TypeError, AttributeError, IndexError):
-        raise AibtError("This is not the JSON of a behavior tree, or it is damaged") from None
+    """The path or hash of the tree, which is empty without one, and the tree"""
+    text = text.replace("\r\n", "\n")
+    resource, separator, rest = text.partition(SEPARATOR)
+    if separator:
+        tree = _Reader().tree(rest, resource.count("\n") + 1)
+    else:
+        resource, tree = "", _Reader().tree(text, 1)
     format.check(tree)
-    return tree
+    return resource.strip(), tree

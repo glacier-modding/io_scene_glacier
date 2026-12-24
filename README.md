@@ -38,8 +38,9 @@ gets the meshes and textures from the game with `rpkg-cli` and `HMTextureTools`,
 AI behavior trees, which decide what NPCs do, can be seen, edited and made in the *AI Behavior Tree* editor. Its *Behavior
 Tree* menu imports the trees of Hitman 3 from the game or from a file, exports them, and makes new ones: an empty one, a
 dog that follows 47, a partner who fights beside him from cover, or one for the guards so that they fight the partner too.
-They can also be exported and imported as the JSON of [hitman-behavior](https://github.com/atampy25/hitman-behavior), which
-Simple Mod Framework 3 uses.
+They can also be exported and imported as `.behavior.txt`, the text of
+[hitman-behavior](https://github.com/atampy25/hitman-behavior). Simple Mod Framework 3 takes it in a content folder in place
+of the `.aibz`, and GlacierKit 3.2 extracts the trees of the game as it.
 
 To use a tree in a scene:
 
