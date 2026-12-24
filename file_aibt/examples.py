@@ -117,6 +117,44 @@ def _shoot():
     return [do("Aim", target=OTHER, duration=0.5), do("Shoot", target=OTHER)]
 
 
+def _until_hit():
+    """Shooting goes on until it is done unless something interrupts it, and a hit is over by then"""
+    return when("IsSharedEventCurrent", NOT | ABORT, target=ME, event="TakingProjectileDamage")
+
+
+def _stay_down(label):
+    """While it hurts. The guards still shoot at him, so the scene should protect him for as long"""
+    return Scope(
+        [when("IsSharedEventCurrent", ABORT, target=ME, event="Wounded")],
+        steps=[do("StandAndAim", target=OTHER, crouch=1)],
+        label=label,
+    )
+
+
+def _stand_up(after, label):
+    """He stays down after a step that has him crouch, and would shoot at what he hides behind"""
+    return Scope([after], steps=[do("StandAndAim", target=OTHER, crouch=0)], label=label)
+
+
+def _wounded():
+    """
+    A hit takes him out of the fight for some seconds, but not again at once, so that he gets to shoot back. No step
+    gives health back, so the scene has to give him plenty of it
+    """
+    return Scope(
+        [
+            when("MaxSharedEventExpired", target=ME, event="TakingProjectileDamage", time=1.0),
+            when("IsCurrent", NOT, target=ME, event="HeWoundedMeLongDistance"),
+        ],
+        steps=[
+            do("RenewSharedEvent", target=ME, event="Wounded", duration=6.0),
+            do("RenewEvent", entity=ME, event="HeWoundedMeLongDistance", comment="Not again at once", duration=9.0),
+            do("Wait"),
+        ],
+        label="Hit by a bullet",
+    )
+
+
 def _draw_weapon():
     return Scope(
         [
@@ -158,18 +196,21 @@ def _cover(number):
                 ],
                 label="Run to it",
             ),
+            _stay_down("Stay down while it hurts"),
             Scope(
                 [when("IsCurrent", ABORT, target=ME, event="NeedCover")],
                 steps=[do("StandAndAim", target=OTHER, crouch=1)],
                 label="Duck",
             ),
+            _stand_up(when("MaxExpired", ABORT, target=ME, event="NeedCover", time=1.0), "Rise"),
+            _stand_up(when("MaxSharedEventExpired", ABORT, target=ME, event="Wounded", time=1.0), "Get up again"),
             Scope(
-                [when("IsCurrent", target=OTHER, event="InSight")],
+                [when("IsCurrent", target=OTHER, event="InSight"), _until_hit()],
                 steps=[
                     *_shoot(),
                     do("RenewEvent", entity=ME, event="NeedCover", comment="Duck between shots", duration=2.5),
                 ],
-                label="Rise and shoot",
+                label="Shoot from cover",
             ),
             Scope(
                 steps=[
@@ -188,7 +229,7 @@ def _cover(number):
 def partner():
     """
     Follows 47, sneaks when he does, and keeps watch while he drags a body. Fights the guards who fight 47, from the
-    first cover near him
+    first cover near him, and stays down for some seconds when he is hit
     """
     in_sight = when("IsCurrent", target=OTHER, event="InSight")
     look_around = do("PlayAnimation", animation="Investigate_LookAround", blocking_time=-1.0)
@@ -236,7 +277,9 @@ def partner():
                 label="Turn to a guard in sight",
             ),
             *(_cover(number) for number in range(COVERS)),
-            Scope([in_sight], steps=_shoot(), label="Shoot from here"),
+            _stay_down("Crouch while it hurts"),
+            _stand_up(when("MaxSharedEventExpired", ABORT, target=ME, event="Wounded", time=1.0), "Get up"),
+            Scope([in_sight, _until_hit()], steps=_shoot(), label="Shoot from here"),
             Scope(
                 steps=[
                     do("UpdateKnownLocation", target=OTHER),
@@ -260,6 +303,7 @@ def partner():
     sneaking = when("IsSharedEventCurrent", target=HITMAN, event="Sneaking")
     root = Scope(
         scopes=[
+            _wounded(),
             fight,
             assist,
             Scope(

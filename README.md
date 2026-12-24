@@ -55,6 +55,19 @@ To use a tree in a scene:
 The game's own steps for gunfights only work against 47. *Cover Fight Season Two* crashes the game when the NPC fights
 someone else, so the examples aim, shoot and duck with steps of their own.
 
+Bullets of NPCs go through other NPCs without hurting them, unless the scene allows it for each one's weapon. To let the
+partner and the guards hurt each other, the scene needs, for each of them:
+
+* A `ZActorItemAction` with the NPC as its `m_pActor` and someone to shoot at as its `m_rShootTarget`. Its *Shoot* pin fires
+  one shot, and from then on the weapon that the NPC has in hand can hurt NPCs.
+* Something to trigger that pin once the weapon is in hand: a `ZActorKnowledgeCondition` for `AISET_Shooting`, a
+  `valuebool_changed` template with that as its `m_rValueEntity`, and a `ZVoidSignalOnceEntity` between its *OnTrue* and
+  *Shoot*.
+
+The partner goes down for some seconds when he is hit, and has the shared event `AISET_Wounded` for as long. A
+`ZAIModifierActor` with `m_bBlockDeath`, set and cleared by a condition for that event, protects him meanwhile. Nothing that
+we know of gives an NPC health back, so give his outfit plenty of `m_fHitPoints`.
+
 With [ZHMModSDK](https://github.com/OrfeasZ/ZHMModSDK)'s Editor mod, objects can also be linked to entities of the running
 game, such as the parts of an outfit, so that moving one moves the other, and reshaping an outfit part shows in the game
 (*Glacier* tab > *Editor Connection*).
