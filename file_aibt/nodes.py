@@ -664,6 +664,7 @@ class AIBT_MT_tree(bpy.types.Menu):
         layout.operator("import_scene.glacier_aibt", text="Import...", icon="IMPORT")
         layout.operator_menu_enum("aibt.import_game", "tree", text="Import from the Game")
         layout.operator("export_scene.glacier_aibt", text="Export...", icon="EXPORT")
+        layout.operator("export_scene.glacier_aibt_json", text="Export JSON...", icon="EXPORT")
         layout.separator()
         layout.operator("aibt.check", icon="CHECKMARK")
         layout.operator("aibt.arrange", icon="NODETREE")
@@ -712,6 +713,7 @@ class AIBT_PT_tree(bpy.types.Panel):
         row.operator("aibt.check", icon="CHECKMARK")
         row.operator("aibt.arrange", icon="NODETREE")
         layout.operator("export_scene.glacier_aibt", text="Export...", icon="EXPORT")
+        layout.operator("export_scene.glacier_aibt_json", text="Export JSON...", icon="EXPORT")
         layout.operator("aibt.copy_entities", icon="COPYDOWN")
 
 

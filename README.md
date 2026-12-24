@@ -37,7 +37,23 @@ gets the meshes and textures from the game with `rpkg-cli` and `HMTextureTools`,
 
 AI behavior trees, which decide what NPCs do, can be seen, edited and made in the *AI Behavior Tree* editor. Its *Behavior
 Tree* menu imports the trees of Hitman 3 from the game or from a file, exports them, and makes new ones: an empty one, a
-dog that follows 47, or a partner who fights beside him. It also copies the entities that give a tree to an NPC in a scene.
+dog that follows 47, a partner who fights beside him from cover, or one for the guards so that they fight the partner too.
+They can also be exported and imported as the JSON of [hitman-behavior](https://github.com/atampy25/hitman-behavior), which
+Simple Mod Framework 3 uses.
+
+To use a tree in a scene:
+
+1. Export it as an `.aibz` with *Entity for Scenes*. The files go in a chunk folder of the mod, along with the
+   `_behavior.entity.json`, which has the tree and what starts it.
+2. Use *Copy Entity for a Scene* and paste that into the entity JSON of the scene. Set `m_pActor` to the NPC, and the others
+   to what the tree uses: *Cover 1* to *3* of the partner are entities at places to fight from, such as behind a desk, and
+   can be left empty. *Partner* of the guards is the NPC of the partner.
+3. Trigger its *Promote* pin when the NPC should start to use the tree.
+4. If the scene isn't in the chunk that has the class of behavior trees (`0028607138892D70`), add that to the `dependencies`
+   of the mod's manifest with the `toChunk` of the scene, or the game crashes when it loads the scene.
+
+The game's own steps for gunfights only work against 47. *Cover Fight Season Two* crashes the game when the NPC fights
+someone else, so the examples aim, shoot and duck with steps of their own.
 
 With [ZHMModSDK](https://github.com/OrfeasZ/ZHMModSDK)'s Editor mod, objects can also be linked to entities of the running
 game, such as the parts of an outfit, so that moving one moves the other, and reshaping an outfit part shows in the game
