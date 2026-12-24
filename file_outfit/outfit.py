@@ -78,6 +78,14 @@ class Template:
         pairs = [(_ref(t.get("originalEntity")), t.get("originalProperty")) for t in targets]
         return [pair for pair in pairs if pair[0] in self.entities and pair != (entity, name)]
 
+    def body_part(self, entity):
+        """The entity that is the body part when @p entity is worn: a group can have it in it, and expose it as its own"""
+        seen = set()
+        while entity in self.entities and entity not in seen:
+            seen.add(entity)
+            entity = _ref((self.entities[entity].get("exposedInterfaces") or {}).get("ZBodyPartEntity")) or entity
+        return entity
+
     def properties(self, overrides):
         """The values of the properties by entity, once @p overrides are set on the root"""
         values = {
@@ -184,7 +192,7 @@ class Reader:
         # An instance that sets the parts names entities beside itself, so that none of the template's own are worn
         worn = values[template.root].get("m_aBodyParts") or None
         if worn:
-            worn = {_ref(part) for part in worn}
+            worn = {template.body_part(_ref(part)) for part in worn}
 
         def place(entity, seen=()):
             if entity == template.root or entity not in values or entity in seen:
@@ -206,7 +214,11 @@ class Reader:
                 continue
             name = data.get("name") or entity
             if path and entity in (template.root,) or name.lower() == "mesh":
-                name = path[-1][1] if path else name
+                group = _ref(data.get("parent"))
+                if path:
+                    name = path[-1][1]
+                elif group != template.root:
+                    name = template.entities.get(group, {}).get("name") or name
 
             if _is_part_template(factory):
                 if worn and entity not in worn and self._is_weighted(factory, own, path):
