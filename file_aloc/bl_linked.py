@@ -73,7 +73,7 @@ def export_linked_collision(armature, filepath, objects, intact_bone=1):
 def write_file(filepath, data):
     with open(filepath, "wb") as f:
         f.write(data)
-    from ..glacier_meta import resource_hash
+    from ..glacier_meta import resource_hash, write_metadata
 
     if resource_hash(filepath):
         size = os.path.getsize(filepath)
@@ -91,6 +91,7 @@ def write_file(filepath, data):
         }
         with open(filepath + ".meta.json", "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=4)
+        write_metadata(filepath, "ALOC")
 
 
 GAME = "glacier_game"

@@ -525,9 +525,11 @@ def export_animation(
         origin,
     )
     mjba.save(filepath)
-    if not original_path:
-        from ..glacier_meta import FLAG_INSTALL_DEPENDENCY, resource_hash, write_meta
+    from ..glacier_meta import FLAG_INSTALL_DEPENDENCY, keep_metadata, resource_hash, write_meta
 
+    if original_path:
+        keep_metadata(filepath, "MJBA", original_path)
+    else:
         # The game finds the rig through the meta file, as the first reference
         rig_hash = resource_hash(mrtr_path)
         if rig_hash:

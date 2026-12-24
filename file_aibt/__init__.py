@@ -236,7 +236,7 @@ class ExportAIBT(bpy.types.Operator, ExportHelper):
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
         if resource_hash(self.filepath) is None:
-            self.report({"WARNING"}, "The file is not named by a hash, so it has no .meta.json")
+            self.report({"WARNING"}, "The file is not named by a hash, so it has no meta files")
         elif count:
             self.report({"WARNING"}, "Exported, with %d things to look at in the marked nodes" % count)
         else:

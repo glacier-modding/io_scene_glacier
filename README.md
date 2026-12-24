@@ -35,6 +35,11 @@ The addon supports the following formats:
 A whole outfit can be imported at once from its entity JSON, onto one armature (*File > Import > Glacier Outfit*). This
 gets the meshes and textures from the game with `rpkg-cli` and `HMTextureTools`, which come with Simple Mod Framework.
 
+Files that are named by their hash are exported with what they refer to, such as the rig of an animation: new ones as
+`.meta.json` for Simple Mod Framework 2, and as `.metadata.json` for version 3. Keep both next to the file in the mod. An
+edited mesh or animation of the game gets the `.metadata.json` too, from the `.meta` or `.meta.json` next to the file it was
+imported from, as version 3 needs it even when the file replaces one of the game.
+
 AI behavior trees, which decide what NPCs do, can be seen, edited and made in the *AI Behavior Tree* editor. Its *Behavior
 Tree* menu imports the trees of Hitman 3 from the game or from a file, exports them, and makes new ones: an empty one, a
 dog that follows 47, a partner who fights beside him from cover, or one for the guards so that they fight the partner too.

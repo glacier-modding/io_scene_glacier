@@ -191,7 +191,7 @@ class ExportLinkedCollision(Operator, ExportHelper):
 
     bl_idname = "export_scene.glacier_linked_collision"
     bl_label = "Export Linked Collision"
-    filename_ext = ".aloc"
+    filename_ext = ".ALOC"
     filter_glob: StringProperty(default="*.aloc", options={"HIDDEN"})
 
     intact_bone: IntProperty(

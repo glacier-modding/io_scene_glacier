@@ -15,6 +15,7 @@ from .. import io_binary
 from .. import BlenderUI
 from ..file_aloc import format as aloc_format
 from ..file_mat import materials as mat_materials
+from ..glacier_meta import keep_metadata, write_metadata
 from . import cloth
 from .bl_import_prim import IMPORTED_VERTEX_INDEX, IMPORTED_POSITION, IMPORTED_FRAME, IMPORTED_VERTEX_CHECK, vertex_check
 
@@ -328,8 +329,16 @@ def save_prim(
                 ],
             )
 
+        if not export_scene:
+            same_game = collection.get("glacier_prim_game") == prim_game
+            keep_metadata(
+                os.fsdecode(prim_export_path),
+                "PRIM",
+                collection.get("glacier_prim", "") if same_game else "",
+            )
+
         if export_scene:
-            write_prim_meta(prim_export_path + b".meta.json", materials)
+            write_prim_meta(os.fsdecode(prim_export_path), materials)
 
             write_aloc = False
             # Only export to ALOC if data and collision types are both not set to NONE
@@ -2025,7 +2034,7 @@ def write_geomentity(
         json.dump(geomentity_json, f, ensure_ascii=False, indent=4)
 
 
-def write_prim_meta(output_path, materials):
+def write_prim_meta(prim_path, materials):
     meta_json = {
         "hash_value": "000D4DE6CA5229F8",
         "hash_offset": 8693330,
@@ -2044,5 +2053,8 @@ def write_prim_meta(output_path, materials):
                 meta_json["hash_reference_data"].append(
                     {"hash": materials[m]["ioi_path"], "flag": "5F"}
                 )
-    with open(output_path, "w", encoding="utf-8") as f:
+    with open(prim_path + ".meta.json", "w", encoding="utf-8") as f:
         json.dump(meta_json, f, ensure_ascii=False, indent=4)
+    write_metadata(
+        prim_path, "PRIM", [(r["hash"], r["flag"]) for r in meta_json["hash_reference_data"]]
+    )
