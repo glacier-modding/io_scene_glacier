@@ -14,7 +14,7 @@ from ..glacier_meta import read_references
 
 GAMES = ("HITMAN 3", "HITMAN2", "HITMAN™", "HITMAN")
 TEXTURE_FILE = re.compile(r"([0-9A-F]{16})\.(TEXT|TEXD)", re.IGNORECASE)
-RESOURCE_FILE = re.compile(r"([0-9A-F]{16})\.(PRIM|BORG)", re.IGNORECASE)
+RESOURCE_FILE = re.compile(r"([0-9A-F]{16})\.(PRIM|BORG|MRTR)", re.IGNORECASE)
 TEMP_HASH = re.compile(r'"tempHash"\s*:\s*"([0-9A-Fa-f]{16})"')
 
 
@@ -93,7 +93,7 @@ class Extractor:
         return self._get(ids, "-extract_entity_to_qn", self.mod_templates, r"([0-9A-F]{16})\.entity\.json")
 
     def resources(self, ids):
-        """The paths of the PRIMs and BORGs, by ID"""
+        """The paths of the PRIMs, BORGs and MRTRs, by ID"""
         return self._get(ids, "-extract_latest_hash", self.mod_files, RESOURCE_FILE.pattern)
 
     def behavior_trees(self, ids):
@@ -180,7 +180,7 @@ class Extractor:
 
 def _mod_files(outfit_path):
     """
-    The entity JSONs and the PRIMs and BORGs of the mod that a file is in, by ID: those in Simple Mod Framework's content
+    The entity JSONs and the PRIMs, BORGs and MRTRs of the mod that a file is in, by ID: those in Simple Mod Framework's content
     folder that it is in, else those beside it
     """
     folder = os.path.dirname(os.path.abspath(outfit_path))

@@ -19,6 +19,10 @@ PRIM_IN_FACTORY = re.compile(r"\[(assembly:/[^\[\]]*\.prim)\]", re.IGNORECASE)
 
 MATERIAL_FACTORY = re.compile(r"(\[assembly:/.*\.mi\])\.(pc_)?entitytype", re.IGNORECASE)
 
+# The rig (MRTR) that the animations of all people are made for, 47's too: [assembly:/geometry/characters/_export_rigs/
+# biped~~.xml].pc_rtr. Outfits don't name it. Only crowds have another
+BIPED_RIG = "00E71E841B0C2B05"
+
 # prim: runtime ID. placement: from the outfit's root, a list of ("BONE", name) and ("TRANSFORM", SMatrix43 value).
 # materials: what the outfit changes of the PRIM's materials, as {ID of the material: {property: value}}
 Part = namedtuple("Part", "name prim is_weighted placement materials")

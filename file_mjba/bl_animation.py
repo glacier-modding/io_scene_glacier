@@ -119,8 +119,11 @@ def _candidates(mjba_path, kind):
     return sorted(candidates.values())
 
 
-def find_dependency(mjba_path, kind):
-    """A file of a kind whose hash is listed in the meta file of a MJBA (RPKG Tool)"""
+def find_dependency(mjba_path, kind, others=()):
+    """
+    A file of a kind whose hash is listed in the meta file of a MJBA (RPKG Tool), of those
+    near it and @p others
+    """
     meta = b""
     for extension in (".meta", ".meta.json", ".meta.JSON"):
         if os.path.isfile(mjba_path + extension):
@@ -128,7 +131,7 @@ def find_dependency(mjba_path, kind):
                 meta += f.read().upper() if "json" in extension.lower() else f.read()
     if not meta:
         return None
-    for path in _candidates(mjba_path, kind):
+    for path in _candidates(mjba_path, kind) + list(others):
         name = os.path.basename(path).split(".")[0].upper()
         try:
             packed = struct.pack("<Q", int(name, 16))
@@ -139,24 +142,26 @@ def find_dependency(mjba_path, kind):
     return None
 
 
-def find_rig(mjba_path, mjba):
+def find_rig(mjba_path, mjba, usual=""):
     """
     Look for the MRTR of a MJBA in its folder, and in the MRTR folder next to it (this is
-    how RPKG Tool extracts files).
+    how RPKG Tool extracts files). The rig that the armature has, @p usual, is taken when it is
+    the one of the MJBA, or when it fits and none there does.
     """
-    found = find_dependency(mjba_path, "MRTR")
+    usual = [usual] if usual and os.path.isfile(usual) else []
+    found = find_dependency(mjba_path, "MRTR", usual)
     if found:
         return found
-    candidates = _candidates(mjba_path, "MRTR")
 
-    fitting = []
-    for path in candidates:
-        try:
-            bones = len(read_rig(path).hierarchy.bone_parents)
-        except (MjbaError, OSError):
-            continue
-        if bones == mjba.rig_bone_count:
-            fitting.append(path)
+    def of_size(paths):
+        for path in paths:
+            try:
+                if len(read_rig(path).hierarchy.bone_parents) == mjba.rig_bone_count:
+                    yield path
+            except (MjbaError, OSError):
+                continue
+
+    fitting = list(of_size(_candidates(mjba_path, "MRTR"))) or list(of_size(usual))
     if len(fitting) == 1:
         return fitting[0]
     raise MjbaError(
@@ -331,7 +336,7 @@ def import_animation(
     from the rig.
     """
     mjba = Mjba.load(mjba_path)
-    mrtr_path = mrtr_path or find_rig(mjba_path, mjba)
+    mrtr_path = mrtr_path or find_rig(mjba_path, mjba, obj.get("glacier_mrtr", "") if obj else "")
     rig = load_rig(mrtr_path, mjba)
     if obj is None:
         name = os.path.basename(mrtr_path).split(".")[0]
@@ -456,7 +461,7 @@ def export_animation(
 ):
     if original_path:
         mjba = Mjba.load(original_path)
-        mrtr_path = mrtr_path or find_rig(original_path, mjba)
+        mrtr_path = mrtr_path or find_rig(original_path, mjba, obj.get("glacier_mrtr", ""))
         rig = load_rig(mrtr_path, mjba)
     else:
         # A new animation, started from the rest pose of the rig

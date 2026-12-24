@@ -101,7 +101,7 @@ class ImportOutfit(bpy.types.Operator, ImportHelper):
             if not any(parts for _, parts, _ in outfits):
                 raise outfit.OutfitError("No meshes of an outfit were found in " + os.path.basename(self.filepath))
             ids = {part.prim for _, parts, _ in outfits for part in parts} | {rig for _, _, rig in outfits if rig}
-            files = extractor.resources(sorted(ids))
+            files = extractor.resources(sorted(ids | {outfit.BIPED_RIG}))
             context.window_manager.progress_update(2)
             for i, (name, parts, rig) in enumerate(outfits):
                 missing, meshes = bl_import_outfit.import_outfit(

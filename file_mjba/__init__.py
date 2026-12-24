@@ -18,7 +18,8 @@ class MjbaSettings(PropertyGroup):
     mrtr_path: StringProperty(
         name="Rig (MRTR)",
         description="The MRTR that the animation was made for. Leave empty to look for it "
-        "in the folder of the MJBA, or in a MRTR folder next to that",
+        "in the folder of the MJBA, or in a MRTR folder next to that, and else to use the one "
+        "of the armature, which is shown below",
         subtype="FILE_PATH",
     )
 

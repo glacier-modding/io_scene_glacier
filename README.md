@@ -34,6 +34,7 @@ The addon supports the following formats:
 
 A whole outfit can be imported at once from its entity JSON, onto one armature (*File > Import > Glacier Outfit*). This
 gets the meshes and textures from the game with `rpkg-cli` and `HMTextureTools`, which come with Simple Mod Framework.
+The armature also gets the rig (MRTR) that the game's animations of people are made for, to import or make animations.
 
 Files that are named by their hash are exported with what they refer to, such as the rig of an animation: new ones as
 `.meta.json` for Simple Mod Framework 2, and as `.metadata.json` for version 3. Keep both next to the file in the mod. An

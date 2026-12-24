@@ -104,6 +104,8 @@ def import_outfit(operator, context, name, parts, rig_id, files, is_only_high, o
         armature = bpy.data.objects.new(name, data)
         armature.location.x = offset
         top.objects.link(armature)
+        if outfit.BIPED_RIG in files:
+            armature["glacier_mrtr"] = os.path.abspath(files[outfit.BIPED_RIG])
     else:
         failed.append("the bone rig")
 
