@@ -133,4 +133,10 @@ def import_outfit(operator, context, name, parts, rig_id, files, is_only_high, o
         for obj in hidden:
             obj.hide_set(True)
     context.view_layer.update()
+    if armature:
+        # The panels in the sidebar are about the active armature
+        for obj in list(context.selected_objects):
+            obj.select_set(False)
+        armature.select_set(True)
+        context.view_layer.objects.active = armature
     return failed, imported

@@ -14,12 +14,31 @@ from .format import MjbaError
 # ------------------------------------------------------------------------
 
 
+def _shown_path(name, prop, remembered, description):
+    """
+    The field of a path in the panel. While @p prop is empty it shows the file that is used in its place, which the
+    selected armature remembers, without choosing it for other armatures too
+    """
+
+    def of_armature():
+        obj = active_armature(bpy.context)
+        return obj.get(remembered, "") if obj is not None else ""
+
+    def get(self):
+        return getattr(self, prop) or of_armature()
+
+    def set(self, value):
+        setattr(self, prop, "" if value == of_armature() else value)
+
+    return StringProperty(name=name, description=description, subtype="FILE_PATH", get=get, set=set)
+
+
 class MjbaSettings(PropertyGroup):
     mrtr_path: StringProperty(
         name="Rig (MRTR)",
         description="The MRTR that the animation was made for. Leave empty to look for it "
         "in the folder of the MJBA, or in a MRTR folder next to that, and else to use the one "
-        "of the armature, which is shown below",
+        "of the armature",
         subtype="FILE_PATH",
     )
 
@@ -28,6 +47,22 @@ class MjbaSettings(PropertyGroup):
         description="The game animation that is replaced, everything that Blender can't "
         "edit is copied from it. Leave empty to use the last imported MJBA",
         subtype="FILE_PATH",
+    )
+
+    shown_mrtr: _shown_path(
+        "Rig (MRTR)",
+        "mrtr_path",
+        "glacier_mrtr",
+        "The MRTR that the animation was made for. Unless you choose one, the MRTR in the folder of the MJBA is used, "
+        "or in a MRTR folder next to that, and else that of the armature, which is shown here",
+    )
+
+    shown_mjba: _shown_path(
+        "Original (MJBA)",
+        "original_path",
+        "glacier_mjba",
+        "The game animation that is replaced, everything that Blender can't edit is copied from it. Unless you choose "
+        "one, the MJBA that was last imported on the armature is used, which is shown here",
     )
 
     borg_path: StringProperty(
@@ -46,10 +81,12 @@ class MjbaSettings(PropertyGroup):
 
 
 def active_armature(context):
-    """The selected game armature (also when its mesh or its edit rig is selected)"""
+    """The selected game armature (also when its mesh, a part of its outfit or its edit rig is selected)"""
     from .bl_edit_rig import game_armature
 
     obj = context.object
+    if obj is not None and obj.type == "EMPTY":
+        obj = obj.parent
     if obj is not None and obj.type == "MESH":
         obj = obj.find_armature()
     obj = game_armature(obj)
@@ -431,18 +468,13 @@ class GLACIER_PT_animationPanel(Panel):
             layout.label(text="Select an armature", icon="INFO")
         else:
             layout.label(text=obj.name, icon="ARMATURE_DATA")
-        def path_field(prop, label, remembered):
-            # The fields are optional, show what is used when they are empty
-            layout.label(text=label)
-            layout.prop(settings, prop, text="")
-            if not getattr(settings, prop) and obj is not None and obj.get(remembered):
-                layout.label(text=os.path.basename(obj[remembered]), icon="LINKED")
-
-        path_field("mrtr_path", "Rig (MRTR):", "glacier_mrtr")
+        layout.label(text="Rig (MRTR):")
+        layout.prop(settings, "shown_mrtr", text="")
         layout.operator(ImportMJBA.bl_idname, text="Import MJBA")
         layout.separator()
-        path_field("original_path", "Original MJBA:", "glacier_mjba")
-        if not settings.original_path and (obj is None or not obj.get("glacier_mjba")):
+        layout.label(text="Original MJBA:")
+        layout.prop(settings, "shown_mjba", text="")
+        if not settings.shown_mjba:
             layout.label(text="None: a new animation for the rig", icon="INFO")
         layout.operator(ExportMJBA.bl_idname, text="Export MJBA")
 
