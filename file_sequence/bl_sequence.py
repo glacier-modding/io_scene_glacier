@@ -98,7 +98,7 @@ def _key_curve(obj, path, index, data, first, length, scale, group):
     curve = next(
         c
         for c in fcurves(obj.animation_data.action, obj)
-        if c.data_path == path and c.array_index == index
+        if c.data_path == path and c.array_index == max(index, 0)
     )
     points = curve.keyframe_points
     while len(points):
@@ -147,7 +147,7 @@ def _read_curve(obj, action, path, index, first, length, scale):
         (
             c
             for c in fcurves(action, obj)
-            if c.data_path == path and c.array_index == index
+            if c.data_path == path and c.array_index == max(index, 0)
         ),
         None,
     )
