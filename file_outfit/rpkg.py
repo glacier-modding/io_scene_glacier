@@ -12,10 +12,14 @@ from concurrent.futures import ThreadPoolExecutor
 from .outfit import OutfitError, runtime_id
 from ..glacier_meta import read_references
 
+# What Simple Mod Framework 3 has for the entities of materials and aspects, which are not in QuickEntity's format
+NOT_TEMPLATES = (".material.entity.json", ".aspect.entity.json")
 GAMES = ("HITMAN 3", "HITMAN2", "HITMAN™", "HITMAN")
 TEXTURE_FILE = re.compile(r"([0-9A-F]{16})\.(TEXT|TEXD)", re.IGNORECASE)
 RESOURCE_FILE = re.compile(r"([0-9A-F]{16})\.(PRIM|BORG|MRTR)", re.IGNORECASE)
-TEMP_HASH = re.compile(r'"tempHash"\s*:\s*"([0-9A-Fa-f]{16})"')
+# What an entity JSON is of comes first in it: the "factory" since QuickEntity 3.2, and the "tempHash" before, when a
+# "factory" was only that of an entity in it
+TEMPLATE = re.compile(r'\s*\{\s*"(?:factory|tempHash)"\s*:\s*"([^"\\]+)"')
 
 
 def _steam_libraries():
@@ -200,12 +204,12 @@ def _mod_files(outfit_path):
             resource = RESOURCE_FILE.fullmatch(name)
             if resource:
                 files[resource.group(1).upper()] = path
-            elif name.lower().endswith(".entity.json"):
+            elif name.lower().endswith(".entity.json") and not name.lower().endswith(NOT_TEMPLATES):
                 try:
                     with open(path, encoding="utf-8-sig", errors="replace") as file:
-                        match = TEMP_HASH.search(file.read(1000))
+                        match = TEMPLATE.match(file.read(1000))
                 except OSError:
                     continue
                 if match:
-                    templates[match.group(1).upper()] = path
+                    templates[runtime_id(match.group(1))] = path
     return templates, files

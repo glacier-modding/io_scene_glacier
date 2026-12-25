@@ -1,5 +1,6 @@
 """
-Finds the meshes of an outfit in its QuickEntity JSON, the format that GlacierKit saves entities in.
+Finds the meshes of an outfit in its QuickEntity JSON, the format that GlacierKit saves entities in. Both that of
+GlacierKit 2 (QuickEntity 3.2) and that of GlacierKit 1 and rpkg-cli (3.1) are read.
 
 An outfit is a template whose root names the bone rig (m_pBonesAndCollisionResource) and the parts it wears
 (m_aBodyParts). A part is an entity with a weighted PRIM (m_pMeshResource), or an instance of another template with such
@@ -34,10 +35,14 @@ class OutfitError(Exception):
     pass
 
 
+def _resource(value):
+    """The path or ID of a resource, which is an "id" since QuickEntity 3.2 and was a "resource" before when it has flags"""
+    return value.get("id") or value.get("resource") if isinstance(value, dict) else value
+
+
 def runtime_id(resource):
     """The ID of a resource, which QuickEntity gives as a path or an ID, or as either with a flag"""
-    if isinstance(resource, dict):
-        resource = resource.get("resource")
+    resource = _resource(resource)
     if not resource:
         return ""
     if HASH.fullmatch(resource):
@@ -46,7 +51,7 @@ def runtime_id(resource):
 
 
 def _path(resource):
-    return ((resource.get("resource") if isinstance(resource, dict) else resource) or "").lower()
+    return (_resource(resource) or "").lower()
 
 
 def _ref(value):
@@ -58,10 +63,12 @@ def _ref(value):
 
 class Template:
     def __init__(self, data):
-        if not isinstance(data, dict) or "entities" not in data or "rootEntity" not in data:
+        # QuickEntity 3.2 renamed "entities"
+        entities = data.get("subEntities", data.get("entities")) if isinstance(data, dict) else None
+        if entities is None or "rootEntity" not in data:
             raise OutfitError("This is not an entity JSON of QuickEntity, which GlacierKit saves entities as")
         self.root = data["rootEntity"]
-        self.entities = data["entities"]
+        self.entities = entities
 
     @staticmethod
     def load(path):
