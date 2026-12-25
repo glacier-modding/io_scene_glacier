@@ -31,24 +31,34 @@ LINKED_BONE = "glacier_linked_bone"
 FRAME_TURN_EPSILON = 1e-6
 # Set on the empties that place the parts of an imported outfit, such as a watch on a wrist
 PART_ORIGIN = "glacier_part_origin"
+# What calculating where such an empty is can be off by when it was not moved
+ORIGIN_EPSILON = 1e-5
 
 
 def get_mesh_matrix(blender_obj):
     """
     The transform that goes into the vertices of an object: where it is in the world, or, for a part of an imported
-    outfit, from the origin of the part, as the outfit is what places it
+    outfit, from the origin of the part, as the outfit is what places it. The game doesn't move parts that bend with an
+    armature, so where the origin of those was moved to goes into the vertices too
     """
     origin = blender_obj.parent
     while origin is not None and not origin.get(PART_ORIGIN):
         origin = origin.parent
     if origin is None:
         return blender_obj.matrix_world.copy()
+    armature = next((m.object for m in blender_obj.modifiers if m.type == "ARMATURE" and m.object), None)
     matrix = mu.Matrix()
     while blender_obj != origin:
         # matrix_local is calculated from the world, so where the outfit is would change it by a rounding error
         matrix = blender_obj.matrix_parent_inverse @ blender_obj.matrix_basis @ matrix
         blender_obj = blender_obj.parent
-    return matrix
+    if armature is None:
+        return matrix
+    # The outfits of a kit are beside each other, so this is from the armature
+    moved = armature.matrix_world.inverted_safe() @ origin.matrix_world
+    if all(abs(moved[i][j] - (i == j)) < ORIGIN_EPSILON for i in range(4) for j in range(4)):
+        return matrix
+    return moved @ matrix
 
 
 def save_prim(
