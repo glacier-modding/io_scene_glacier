@@ -2,10 +2,11 @@
 Meta files for new resources. The game finds the resources a file depends on (a
 MJBA's rig, for example) in the reference table of its meta file. RPKG Tool and
 Simple Mod Framework 2 read it as HASH.TYPE.meta.json, and version 3 of the framework as
-HASH.TYPE.metadata.json. Version 3 gives a file without one no references, even when it
+HASH.TYPE.metadata.json, which GlacierKit 2 saves with the files that it extracts. Version 3 gives a file without one no references, even when it
 replaces one of the game.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -17,12 +18,22 @@ FLAG_INSTALL_DEPENDENCY = "1F"
 # The types of references by the first two bits of the flag, as Simple Mod Framework 3 calls them
 REFERENCE_TYPES = ("install", "normal", "weak", "streamed")
 NO_LANGUAGE = 0x1F
+# The names that it has for some of them in files of the first games
+OLD_TYPES = {"media": "weak", "state": "normal", "entityType": "install"}
+LANGUAGES = ("xx", "en", "fr", "it", "de", "es", "ru", "cn", "tc", "jp")
 
 
 def resource_hash(path):
     """The hash of a file named like 00E71E841B0C2B05.MRTR, or None"""
     name = os.path.basename(path).split(".")[0]
     return name.upper() if re.fullmatch(r"[0-9a-fA-F]{16}", name) else None
+
+
+def resource_id(value):
+    """The hash of a resource that is given as its hash or as its IOI path"""
+    if re.fullmatch(r"[0-9a-fA-F]{16}", value):
+        return value.upper()
+    return "00" + hashlib.md5(value.lower().encode("utf-8")).hexdigest()[2:16].upper()
 
 
 def _new_flag(old):
@@ -35,8 +46,28 @@ def _new_flag(old):
     return REFERENCE_TYPES.index(kind) << 6 | (0x20 if old & 2 else 0) | NO_LANGUAGE
 
 
+def _read_metadata(path):
+    """What _read_table gives, from the .metadata.json of the file at path"""
+    with open(path + ".metadata.json", encoding="utf-8-sig") as f:
+        references = json.load(f).get("references", [])
+    table = []
+    for reference in references:
+        if isinstance(reference, str):
+            reference = {"id": reference}
+        kind = reference.get("type", "install")
+        flag = REFERENCE_TYPES.index(OLD_TYPES.get(kind, kind)) << 6
+        flag |= 0x20 if reference.get("acquired") else 0
+        language = reference.get("language")
+        flag |= LANGUAGES.index(language) if language in LANGUAGES else reference.get("languageCode", NO_LANGUAGE)
+        # Before version 3.0 of Simple Mod Framework was out, the ID was called resource
+        table.append((reference.get("id") or reference["resource"], "%02X" % flag))
+    return table
+
+
 def _read_table(path):
     """The hash, or IOI path, and flag of the references in the meta file of the file at path. None without a meta file"""
+    if os.path.isfile(path + ".metadata.json"):
+        return _read_metadata(path)
     for extension in (".meta.json", ".meta.JSON"):
         if os.path.isfile(path + extension):
             with open(path + extension, encoding="utf-8-sig") as f:
@@ -62,6 +93,17 @@ def _read_table(path):
 def read_references(path):
     """The hashes, or IOI paths, of the references in the meta file of the file at path. Empty without a meta file"""
     return [value for value, _ in _read_table(path) or []]
+
+
+def find_reference(path, candidates):
+    """The first of the candidates, files that are named by their hash, that the file at path refers to, or None"""
+    hashes = set(map(resource_id, read_references(path)))
+    return next((p for p in candidates if resource_hash(p) in hashes), None)
+
+
+def has_meta(path):
+    """Whether the file at path has a meta file, which names what it refers to"""
+    return _read_table(path) is not None
 
 
 def _reference(value, flag):

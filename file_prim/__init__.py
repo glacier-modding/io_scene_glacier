@@ -40,7 +40,8 @@ def find_borg(prim_path):
     uses. Without a meta file, a lone BORG is used. Returns "" when none is found.
     """
     import glob
-    import struct
+
+    from ..glacier_meta import find_reference, has_meta
 
     folder = os.path.dirname(os.path.abspath(prim_path))
     candidates = {}  # the same file can match both patterns on Windows
@@ -50,22 +51,9 @@ def find_borg(prim_path):
             candidates.update((os.path.normcase(p), p) for p in glob.glob(pattern))
     candidates = sorted(candidates.values())
 
-    meta = b""
-    for extension in (".meta", ".meta.json", ".meta.JSON"):
-        if os.path.isfile(prim_path + extension):
-            with open(prim_path + extension, "rb") as f:
-                meta += f.read().upper() if "json" in extension.lower() else f.read()
-    if not meta:
+    if not has_meta(prim_path):
         return candidates[0] if len(candidates) == 1 else ""
-    for path in candidates:
-        name = os.path.basename(path).split(".")[0].upper()
-        try:
-            packed = struct.pack("<Q", int(name, 16))
-        except (ValueError, struct.error):
-            continue
-        if len(name) == 16 and (name.encode() in meta or packed in meta):
-            return path
-    return ""
+    return find_reference(prim_path, candidates) or ""
 
 
 def resolve_borg(prim_path, rig_path):
@@ -111,7 +99,7 @@ class ImportPRIM(bpy.types.Operator, ImportHelper):
     rig_filepath: StringProperty(
         name="BoneRig Path",
         description="Path to the BoneRig (BORG) file, or its name in the folder of the "
-        "prim. Leave empty to use the BORG that the prim's .meta file names, from the "
+        "prim. Leave empty to use the BORG that the prim's metadata file names, from the "
         "prim's folder or a BORG folder next to it",
     )
 

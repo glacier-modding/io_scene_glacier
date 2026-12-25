@@ -45,9 +45,9 @@ sequences can also be imported from the entity JSONs of the versions before.
 
 Files that are named by their hash are exported with what they refer to, such as the rig of an animation: new ones as
 `.metadata.json` for Simple Mod Framework 3, and as `.meta.json` for RPKG Tool and version 2. Only the `.metadata.json` has to
-be next to the file in the mod. An
-edited mesh or animation of the game gets a `.metadata.json` too, from the `.meta` or `.meta.json` next to the file it was
-imported from, as version 3 needs it even when the file replaces one of the game.
+be next to the file in the mod. An edited mesh or animation of the game gets a `.metadata.json` too, from the one that
+GlacierKit saved next to the file it was imported from, or from RPKG Tool's `.meta` or `.meta.json`, as version 3
+needs it even when the file replaces one of the game.
 
 AI behavior trees, which decide what NPCs do, can be seen, edited and made in the *AI Behavior Tree* editor. Its *Behavior
 Tree* menu imports the trees of Hitman 3 from the game or from a file, exports them, and makes new ones: an empty one, a

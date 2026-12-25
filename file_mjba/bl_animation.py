@@ -121,25 +121,12 @@ def _candidates(mjba_path, kind):
 
 def find_dependency(mjba_path, kind, others=()):
     """
-    A file of a kind whose hash is listed in the meta file of a MJBA (RPKG Tool), of those
+    A file of a kind whose hash is listed in the meta file of a MJBA (GlacierKit or RPKG Tool), of those
     near it and @p others
     """
-    meta = b""
-    for extension in (".meta", ".meta.json", ".meta.JSON"):
-        if os.path.isfile(mjba_path + extension):
-            with open(mjba_path + extension, "rb") as f:
-                meta += f.read().upper() if "json" in extension.lower() else f.read()
-    if not meta:
-        return None
-    for path in _candidates(mjba_path, kind) + list(others):
-        name = os.path.basename(path).split(".")[0].upper()
-        try:
-            packed = struct.pack("<Q", int(name, 16))
-        except (ValueError, struct.error):
-            continue
-        if len(name) == 16 and (name.encode() in meta or packed in meta):
-            return path
-    return None
+    from ..glacier_meta import find_reference
+
+    return find_reference(mjba_path, _candidates(mjba_path, kind) + list(others))
 
 
 def find_rig(mjba_path, mjba, usual=""):
