@@ -212,7 +212,7 @@ def dress_actor(actor, character):
 def import_sequence(context, path, sequence_id, folder, keep_lengths=True):
     """Returns a list of warnings"""
     document = seq.load(path)
-    if sequence_id not in document.get("entities", {}):
+    if sequence_id not in seq.entities_of(document):
         raise SequenceError("Select a sequence of the file")
     sequence = seq.Sequence(document, sequence_id)
     resources = Resources(folder)
@@ -427,7 +427,7 @@ def import_sequence(context, path, sequence_id, folder, keep_lengths=True):
             setup_fov(obj)
             collection.objects.link(obj)
             entity = (
-                document["entities"].get(group.target)
+                seq.entities_of(document).get(group.target)
                 if isinstance(group.target, str)
                 else None
             )
@@ -451,7 +451,7 @@ def import_sequence(context, path, sequence_id, folder, keep_lengths=True):
             continue
         reference = json.loads(ref) if ref and ref.startswith("{") else ref
         entity = (
-            document["entities"].get(reference) if isinstance(reference, str) else None
+            seq.entities_of(document).get(reference) if isinstance(reference, str) else None
         )
         name = (
             (entity or {}).get("name")

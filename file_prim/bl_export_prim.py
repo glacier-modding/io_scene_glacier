@@ -15,6 +15,7 @@ from .. import io_binary
 from .. import BlenderUI
 from ..file_aloc import format as aloc_format
 from ..file_mat import materials as mat_materials
+from ..file_mat import smf as mat_smf
 from ..glacier_meta import keep_metadata, write_metadata
 from . import cloth
 from .bl_import_prim import IMPORTED_VERTEX_INDEX, IMPORTED_POSITION, IMPORTED_FRAME, IMPORTED_VERTEX_CHECK, vertex_check
@@ -84,7 +85,6 @@ def save_prim(
     """
     export_file = os.fsencode(filepath)
     export_dir_original = export_file[: export_file.rfind(os.sep.encode())]
-    bpy.context.scene.render.image_settings.file_format = "TARGA"
     collections = []
     material_jsons = mat_materials.Materials()
     hash_list_entries = {}
@@ -795,7 +795,7 @@ def save_prim_sub_mesh(
                                                     ioi_hash_text
                                                     + "~"
                                                     + ioi_hash_texd
-                                                    + ".texture.tga"
+                                                    + ".texture.png"
                                                 )
                                                 image_texture = bpy.data.images[
                                                     l.from_node.image.name
@@ -806,16 +806,13 @@ def save_prim_sub_mesh(
                                                         + os.sep.encode()
                                                         + texture_filename.encode()
                                                     )
-                                                    image_texture.save_render(
-                                                        texture_output_path
-                                                    )
-                                                    text_texd_scale = int(
-                                                        image_texture.size[0]
-                                                    ) * int(image_texture.size[1])
-                                                    write_texture_meta(
-                                                        texture_output_path + b".meta",
-                                                        text_texd_scale,
-                                                        b"\x49",
+                                                    save_texture(
+                                                        image_texture,
+                                                        texture_output_path,
+                                                        ioi_path_text,
+                                                        ioi_path_texd,
+                                                        "Colour",
+                                                        "BC1",
                                                     )
                                     if "Normal" in n.inputs:
                                         for l in n.inputs["Normal"].links:
@@ -886,7 +883,7 @@ def save_prim_sub_mesh(
                                                                 ioi_hash_text
                                                                 + "~"
                                                                 + ioi_hash_texd
-                                                                + ".texture.tga"
+                                                                + ".texture.png"
                                                             )
                                                             image_texture = bpy.data.images[
                                                                 ln.from_node.image.name
@@ -897,23 +894,13 @@ def save_prim_sub_mesh(
                                                                     + os.sep.encode()
                                                                     + texture_filename.encode()
                                                                 )
-                                                                image_texture.save_render(
-                                                                    texture_output_path
-                                                                )
-                                                                text_texd_scale = int(
-                                                                    image_texture.size[
-                                                                        0
-                                                                    ]
-                                                                ) * int(
-                                                                    image_texture.size[
-                                                                        1
-                                                                    ]
-                                                                )
-                                                                write_texture_meta(
-                                                                    texture_output_path
-                                                                    + b".meta",
-                                                                    text_texd_scale,
-                                                                    b"\x55",
+                                                                save_texture(
+                                                                    image_texture,
+                                                                    texture_output_path,
+                                                                    ioi_path_text,
+                                                                    ioi_path_texd,
+                                                                    "Normal",
+                                                                    "BC5",
                                                                 )
                                     # specular_node = None
                                     if bpy.app.version >= (4, 0, 0):
@@ -972,7 +959,7 @@ def save_prim_sub_mesh(
                                                     ioi_hash_text
                                                     + "~"
                                                     + ioi_hash_texd
-                                                    + ".texture.tga"
+                                                    + ".texture.png"
                                                 )
                                                 image_texture = bpy.data.images[
                                                     l.from_node.image.name
@@ -985,16 +972,13 @@ def save_prim_sub_mesh(
                                                         + os.sep.encode()
                                                         + texture_filename.encode()
                                                     )
-                                                    image_texture.save_render(
-                                                        texture_output_path
-                                                    )
-                                                    text_texd_scale = int(
-                                                        image_texture.size[0]
-                                                    ) * int(image_texture.size[1])
-                                                    write_texture_meta(
-                                                        texture_output_path + b".meta",
-                                                        text_texd_scale,
-                                                        b"\x5A",
+                                                    save_texture(
+                                                        image_texture,
+                                                        texture_output_path,
+                                                        ioi_path_text,
+                                                        ioi_path_texd,
+                                                        "Colour",
+                                                        "BC7",
                                                     )
                                     first_material_found = True
                                     ioi_path = (
@@ -1747,24 +1731,21 @@ def get_vertices_and_indices(blender_obj):
     return vertices, indices
 
 
-def write_texture_meta(output_path, texture_size, format):
-    meta_data = b"\x00\x00\x00\x00\x48\x00\x00\x00"
-    meta_data += format
-    meta_data += b"\x00\x01"
-    scaling = b"\x00\x00\x00\x00\x00"
-    if texture_size == 32768 or texture_size == 65536:
-        scaling = b"\x01\x01\x00\x00\x00"
-    elif texture_size == 131072 or texture_size == 262144:
-        scaling = b"\x02\x02\x00\x00\x00"
-    elif texture_size == 524288 or texture_size == 1048576:
-        scaling = b"\x03\x03\x00\x00\x00"
-    elif texture_size == 2097152 or texture_size == 4194304:
-        scaling = b"\x04\x04\x00\x00\x00"
-    elif texture_size == 8388608 or texture_size == 16777216:
-        scaling = b"\x05\x05\x00\x00\x00"
-    meta_data += scaling
-    with open(output_path, "wb") as f:
-        f.write(meta_data)
+def save_texture(image, output_path, text, texd, kind, render_format):
+    """Saves an image as a PNG, with the texture.json that Simple Mod Framework makes a texture of it by"""
+    settings = bpy.context.scene.render.image_settings
+    names = ("file_format", "color_mode", "color_depth")
+    old = [getattr(settings, name) for name in names]
+    try:
+        for name, value in zip(names, ("PNG", "RGBA", "8")):
+            setattr(settings, name, value)
+        image.save_render(os.fsdecode(output_path))
+    finally:
+        for name, value in zip(names, old):
+            setattr(settings, name, value)
+    texture = {"text": text, "texd": texd, "type": kind, "format": render_format}
+    with open(os.path.splitext(os.fsdecode(output_path))[0] + ".json", "w", encoding="utf-8") as f:
+        json.dump(texture, f, ensure_ascii=False, indent=4)
 
 
 def write_material_json(output_path, material, material_jsons):
@@ -1866,8 +1847,12 @@ def write_material_json(output_path, material, material_jsons):
                         material["colors"][color_key].value.b,
                     ]
 
+            output_path = os.fsdecode(output_path)
             with open(output_path, "w", encoding="utf-8") as f:
-                json.dump(material_json, f, ensure_ascii=False, indent=4)
+                json.dump(mat_smf.material_instance(material_json), f, ensure_ascii=False, indent=4)
+            entity_path = output_path[: -len(".material.json")] + ".material.entity.json"
+            with open(entity_path, "w", encoding="utf-8") as f:
+                json.dump(mat_smf.material_entity(material_json), f, ensure_ascii=False, indent=4)
 
 
 def get_ioi_path_and_hash(ioi_path):
@@ -1880,10 +1865,10 @@ def write_geomentity(
     collection, geom_export_path, geom_ioi_hash, prim_ioi_path, aloc_ioi_path
 ):
     geomentity_json = {
-        "tempHash": geom_ioi_hash,
-        "tbluHash": "EDIT!!!",
+        "factory": geom_ioi_hash,
+        "blueprint": "EDIT!!!",
         "rootEntity": "2ed3aa8cc1e0b74f",
-        "entities": {
+        "subEntities": {
             "2ed3aa8cc1e0b74f": {
                 "parent": None,
                 "name": "GeomEntity01",
@@ -1899,7 +1884,7 @@ def write_geomentity(
                     },
                     "m_ResourceID": {
                         "type": "ZRuntimeResourceID",
-                        "value": {"resource": prim_ioi_path, "flag": "5F"},
+                        "value": {"id": prim_ioi_path, "type": "normal"},
                     },
                 },
             }
@@ -1910,39 +1895,39 @@ def write_geomentity(
         "pinConnectionOverrideDeletes": [],
         "externalScenes": [],
         "subType": "template",
-        "quickEntityVersion": 3.1,
-        "extraFactoryDependencies": [],
-        "extraBlueprintDependencies": [],
+        "quickEntityVersion": 3.2,
+        "extraFactoryReferences": [],
+        "extraBlueprintReferences": [],
         "comments": [],
     }
     if aloc_ioi_path != "":
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_CollisionResourceID"
         ] = {
             "type": "ZRuntimeResourceID",
-            "value": {"resource": aloc_ioi_path, "flag": "5F"},
+            "value": {"id": aloc_ioi_path, "type": "normal"},
         }
     if int(collection.prim_collection_properties.physics_collision_type) == int(
         aloc_format.PhysicsCollisionType.NONE
     ):
-        geomentity_json["tbluHash"] = "008130A85A690BE8"
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"][
+        geomentity_json["blueprint"] = "008130A85A690BE8"
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"][
             "factory"
         ] = "[modules:/zgeomentity.class].pc_entitytype"
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"][
             "blueprint"
         ] = "[modules:/zgeomentity.class].pc_entityblueprint"
     elif int(collection.prim_collection_properties.physics_collision_type) == int(
         aloc_format.PhysicsCollisionType.STATIC
     ):
-        geomentity_json["tbluHash"] = "002E141E1B1C6EFE"
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"][
+        geomentity_json["blueprint"] = "002E141E1B1C6EFE"
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"][
             "factory"
         ] = "[assembly:/templates/aspectdummy.aspect]([modules:/zgeomentity.class].entitytype,[modules:/zstaticphysicsaspect.class].entitytype,[modules:/zcollisionresourceshapeaspect.class].entitytype).pc_entitytype"
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"][
             "blueprint"
         ] = "[assembly:/templates/aspectdummy.aspect]([modules:/zgeomentity.class].entitytype,[modules:/zstaticphysicsaspect.class].entitytype,[modules:/zcollisionresourceshapeaspect.class].entitytype).pc_entityblueprint"
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_bRemovePhysics"
         ] = {
             "type": "bool",
@@ -1951,90 +1936,90 @@ def write_geomentity(
     elif int(collection.prim_collection_properties.physics_collision_type) == int(
         aloc_format.PhysicsCollisionType.RIGIDBODY
     ):
-        geomentity_json["tbluHash"] = "00C7E348A80A6E6E"
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"][
+        geomentity_json["blueprint"] = "00C7E348A80A6E6E"
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"][
             "factory"
         ] = "[assembly:/templates/aspectdummy.aspect]([modules:/zgeomentity.class].entitytype,[modules:/zdynamicphysicsaspect.class].entitytype,[modules:/zcollisionresourceshapeaspect.class].entitytype).pc_entitytype"
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"][
             "blueprint"
         ] = "[assembly:/templates/aspectdummy.aspect]([modules:/zgeomentity.class].entitytype,[modules:/zdynamicphysicsaspect.class].entitytype,[modules:/zcollisionresourceshapeaspect.class].entitytype).pc_entityblueprint"
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_bRemovePhysics"
         ] = {
             "type": "bool",
             "value": collection.prim_collection_properties.m_bRemovePhysics,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_bKinematic"
         ] = {
             "type": "bool",
             "value": collection.prim_collection_properties.m_bKinematic,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_bStartSleeping"
         ] = {
             "type": "bool",
             "value": collection.prim_collection_properties.m_bStartSleeping,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_bIgnoreCharacters"
         ] = {
             "type": "bool",
             "value": collection.prim_collection_properties.m_bIgnoreCharacters,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_bEnableCollision"
         ] = {
             "type": "bool",
             "value": collection.prim_collection_properties.m_bEnableCollision,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_bAllowKinematicKinematicContactNotification"
         ] = {
             "type": "bool",
             "value": collection.prim_collection_properties.m_bAllowKinematicKinematicContactNotification,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"]["m_fMass"] = {
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"]["m_fMass"] = {
             "type": "float32",
             "value": collection.prim_collection_properties.m_fMass,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"]["m_fFriction"] = {
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"]["m_fFriction"] = {
             "type": "float32",
             "value": collection.prim_collection_properties.m_fFriction,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_fRestitution"
         ] = {
             "type": "float32",
             "value": collection.prim_collection_properties.m_fRestitution,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_fLinearDampening"
         ] = {
             "type": "float32",
             "value": collection.prim_collection_properties.m_fLinearDampening,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_fAngularDampening"
         ] = {
             "type": "float32",
             "value": collection.prim_collection_properties.m_fAngularDampening,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_fSleepEnergyThreshold"
         ] = {
             "type": "float32",
             "value": collection.prim_collection_properties.m_fSleepEnergyThreshold,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"]["m_ePriority"] = {
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"]["m_ePriority"] = {
             "type": "ECollisionPriority",
             "value": collection.prim_collection_properties.m_ePriority,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"]["m_eCCD"] = {
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"]["m_eCCD"] = {
             "type": "ECCDUsage",
             "value": collection.prim_collection_properties.m_eCCD,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_eCenterOfMass"
         ] = {
             "type": "ECOMUsage",

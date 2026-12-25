@@ -357,15 +357,15 @@ def template(path, name, match, references):
     properties = [(key, "ref_" + key) for key in references]
     resource = template_path(path)
     return {
-        "tempHash": format.resource_id(resource + ".pc_entitytype"),
-        "tbluHash": format.resource_id(resource + ".pc_entityblueprint"),
+        "factory": format.resource_id(resource + ".pc_entitytype"),
+        "blueprint": format.resource_id(resource + ".pc_entityblueprint"),
         "rootEntity": root,
-        "entities": {
+        "subEntities": {
             root: entity(
                 "",
                 None,
                 "[modules:/zentity.class]",
-                inputCopying={"Promote": {"Promote": [promoter]}},
+                inputForwardings={"Promote": {"Promote": [promoter]}},
                 propertyAliases={
                     **alias(promoter, ("m_pActor", "m_pActor")),
                     **alias(behavior, ("m_conditions", "m_conditions"), *properties),
@@ -399,9 +399,9 @@ def template(path, name, match, references):
         "pinConnectionOverrideDeletes": [],
         "externalScenes": [],
         "subType": "template",
-        "quickEntityVersion": 3.1,
-        "extraFactoryDependencies": [],
-        "extraBlueprintDependencies": [],
+        "quickEntityVersion": 3.2,
+        "extraFactoryReferences": [],
+        "extraBlueprintReferences": [],
         "comments": [],
     }
 

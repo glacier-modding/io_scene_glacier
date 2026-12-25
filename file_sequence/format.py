@@ -1,6 +1,8 @@
 """
 Sequences (ZSequenceEntity) in QuickEntity JSON (.entity.json, as used by GlacierKit and
-the Simple Mod Framework).
+the Simple Mod Framework). Files of QuickEntity 3.2 (GlacierKit 2 and version 3 of the
+framework) and of 3.1 (the versions before) are read, and keep their version when a
+sequence is exported to them. New files are of 3.2.
 
 A sequence has tracks and groups (m_aTracksAndGroups). A group (ZEntityGroup) animates
 the entity in m_targetEntity with its tracks, a track holds items that play from
@@ -58,6 +60,11 @@ def ticks(value):
     if isinstance(value, dict):
         return int(value.get("m_nTicks", 0))
     return int(value or 0)
+
+
+def entities_of(document):
+    """The entities of a file, which QuickEntity 3.2 renamed"""
+    return document.get("subEntities", document.get("entities", {}))
 
 
 def ref_key(ref):
@@ -136,7 +143,7 @@ class Item:
     @property
     def resource(self):
         value = prop(self.entity, "m_animationResourceID")
-        return value.get("resource") if isinstance(value, dict) else value
+        return value.get("id", value.get("resource")) if isinstance(value, dict) else value
 
 
 class Track:
@@ -159,7 +166,7 @@ class Group:
 class Sequence:
     def __init__(self, document, sequence_id):
         self.document = document
-        self.entities = document["entities"]
+        self.entities = entities_of(document)
         self.id = sequence_id
         self.entity = self.entities[sequence_id]
         self.name = self.entity.get("name", sequence_id)
@@ -169,7 +176,7 @@ class Sequence:
     def list(document):
         return [
             (key, entity.get("name", key))
-            for key, entity in document.get("entities", {}).items()
+            for key, entity in entities_of(document).items()
             if factory(entity) == "zsequenceentity"
         ]
 
@@ -329,10 +336,10 @@ def new_document(name):
     root = "fffffffffffffffe"
     factory_path, blueprint_path = module_entity("zspatialentity")
     return {
-        "tempHash": ioi_hash(path + ".pc_entitytype"),
-        "tbluHash": ioi_hash(path + ".pc_entityblueprint"),
+        "factory": ioi_hash(path + ".pc_entitytype"),
+        "blueprint": ioi_hash(path + ".pc_entityblueprint"),
         "rootEntity": root,
-        "entities": {
+        "subEntities": {
             root: {
                 "parent": None,
                 "name": name,
@@ -346,9 +353,9 @@ def new_document(name):
         "pinConnectionOverrideDeletes": [],
         "externalScenes": [],
         "subType": "template",
-        "quickEntityVersion": 3.1,
-        "extraFactoryDependencies": [],
-        "extraBlueprintDependencies": [],
+        "quickEntityVersion": 3.2,
+        "extraFactoryReferences": [],
+        "extraBlueprintReferences": [],
         "comments": [],
     }
 
@@ -362,7 +369,7 @@ class SequenceBuilder:
 
     def __init__(self, document, name, duration, origin=None, parent=None, letterbox=True, letterbox_fade=0.0):
         self.document = document
-        self.entities = document["entities"]
+        self.entities = entities_of(document)
         self.duration = duration
         if parent is None:
             parent = document.get("rootEntity")
@@ -523,7 +530,9 @@ class SequenceBuilder:
         group = self._group(name, target)
         resource = {
             "type": "ZRuntimeResourceID",
-            "value": {"resource": animation, "flag": "5F"},
+            "value": {"id": animation, "type": "normal"}
+            if "subEntities" in self.document
+            else {"resource": animation, "flag": "5F"},
         }
         track = self._track(
             "MorphemeBoneTrack",

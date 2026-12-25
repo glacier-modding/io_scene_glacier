@@ -266,7 +266,7 @@ class ExportPRIM(bpy.types.Operator, ExportHelper):
 
     export_materials_textures: BoolProperty(
         name="Export Materials/Textures",
-        description="Exports materials/textures linked to a given collection and creates the files for use in SMF, including:\n  - material.json\n  - TEXTHASH~TEXDHASH.tga\n  - TEXTHASH~TEXDHASH.tga.meta",
+        description="Exports materials/textures linked to a given collection and creates the files for use in SMF, version 3, including:\n  - material.json and material.entity.json\n  - texture.png\n  - texture.json",
         default=True,
     )
 
