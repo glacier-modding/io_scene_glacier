@@ -1,8 +1,10 @@
+from . import bl_linked
 from . import format as aloc_format
 from .format import PhysicsCollisionType, PhysicsDataType, PhysicsCollisionPrimitiveType, PhysicsCollisionLayerType
 import bpy
 import bmesh
 import math
+import mathutils
 
 
 def log(level, msg, filter_field):
@@ -210,10 +212,9 @@ def load_primitive_mesh_objects(aloc, aloc_name, collection, context, include_no
         if include_non_collidable_layers or collidable_layer(capsule.collision_layer):
             log("DEBUG", "Primitive Capsule", "load_aloc")
             bpy.ops.object.select_all(action='DESELECT')
-            cylinder_height = capsule.length - 2 * capsule.radius
-            if cylinder_height < 0:
-                cylinder_height = 0
-            z_offset = cylinder_height / 2
+            # PhysX's capsules lie along their X axis, and have half the length of their cylinder
+            z_offset = capsule.length
+            cylinder_height = 2 * capsule.length
 
             bpy.ops.mesh.primitive_uv_sphere_add(
                 radius=capsule.radius,
@@ -239,6 +240,7 @@ def load_primitive_mesh_objects(aloc, aloc_name, collection, context, include_no
             bpy.ops.object.join()
             obj = bpy.context.active_object
             obj.name = "CapsuleCollider"
+            obj.data.transform(mathutils.Matrix.Rotation(math.pi / 2, 4, "Y"))
             obj.location = (capsule.position[0], capsule.position[1], capsule.position[2])
             if len(capsule.rotation) == 4:
                 obj.rotation_mode = 'QUATERNION'
@@ -277,8 +279,8 @@ def load_aloc(operator, context, filepath, include_non_collidable_layers):
 
     collection = bpy.data.collections.new(aloc_name)
     bpy.context.scene.collection.children.link(collection)
-    collection.prim_collection_properties.physics_data_type = str(PhysicsDataType(aloc.data_type))
-    collection.prim_collection_properties.physics_collision_type = str(PhysicsCollisionType(aloc.collision_type))
+    collection.prim_collection_properties.physics_data_type = str(int(aloc.data_type))
+    collection.prim_collection_properties.physics_collision_type = str(int(aloc.collision_type))
     if aloc.data_type == aloc_format.PhysicsDataType.CONVEX_MESH_AND_TRIANGLE_MESH:
         log("DEBUG", "Converting Convex Mesh and Triangle Mesh ALOC " + aloc_name + " to blender mesh", "load_aloc")
         load_convex_mesh_objects(aloc, aloc_name, collection, context, include_non_collidable_layers)
@@ -300,6 +302,9 @@ def load_aloc(operator, context, filepath, include_non_collidable_layers):
         log("DEBUG", "Converting Vertex Mesh and Primitive Mesh ALOC " + aloc_name + " to blender mesh", "load_aloc")
         load_triangle_mesh_objects(aloc, aloc_name, collection, context, include_non_collidable_layers)
         load_primitive_mesh_objects(aloc, aloc_name, collection, context, include_non_collidable_layers)
+    elif aloc.data_type == aloc_format.PhysicsDataType.SHATTER_LINKED:
+        log("DEBUG", "Converting Shatter Linked ALOC " + aloc_name + " to blender mesh", "load_aloc")
+        bl_linked.import_pieces(aloc.shatters, aloc.shatter_game, collection, context)
     else:
         log("ERROR", "Unknown data type: " + str(aloc.data_type) + " for Mesh ALOC " + aloc_name, "load_aloc")
         return -1

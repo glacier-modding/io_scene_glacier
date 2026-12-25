@@ -1,0 +1,878 @@
+"""
+Sequences in Blender: every animated entity of a sequence becomes an object, every item
+(an animation, a curve) a strip in its NLA tracks, and every camera cut a timeline marker
+bound to a camera. Exporting writes the timing, the curves and the camera cuts back to the
+.entity.json file; everything else in it is kept.
+"""
+
+import json
+import math
+import os
+
+import bpy
+from mathutils import Euler, Matrix
+
+from ..file_mjba import bl_animation
+from ..file_mjba.bl_animation import FOV, fcurves, find_camera, setup_fov
+from ..file_mjba.format import Mjba, MjbaError
+from . import format as seq
+
+SEQUENCE = "glacier_sequence"
+TARGET = "glacier_target"
+GROUP = "glacier_group"
+ITEMS = "glacier_items"
+EULER = ("m_CurveX", "m_CurveY", "m_CurveZ", "m_CurveRotX", "m_CurveRotY", "m_CurveRotZ")
+EULER_PATHS = [("location", i) for i in range(3)] + [
+    ("rotation_euler", i) for i in range(3)
+]
+# Blender radians per degree of a sequence's Euler angles, and of a QuickEntity rotation. The game turns the other
+# way: its angles are Blender's XYZ Euler angles, negated.
+ROTATION_SCALE = -math.radians(1)
+
+
+def _scale(data_path):
+    return ROTATION_SCALE if data_path == "rotation_euler" else 1.0
+
+
+class SequenceError(Exception):
+    pass
+
+
+class Resources:
+    """Extracted game files (named by hash, like RPKG Tool and GlacierKit save them)"""
+
+    def __init__(self, folder):
+        self.files = {}
+        if folder and os.path.isdir(folder):
+            for root, _, names in os.walk(folder):
+                for name in names:
+                    self.files.setdefault(name.upper(), os.path.join(root, name))
+
+    def find(self, resource, kind):
+        if not resource:
+            return None
+        return self.files.get(("%s.%s" % (resource, kind)).upper())
+
+
+def smatrix(value):
+    """A QuickEntity SMatrix43 (rotation in degrees, position in meters) to a Matrix"""
+    if not value:
+        return Matrix()
+    r, p = value.get("rotation", {}), value.get("position", {})
+    rotation = Euler([r.get(a, 0) * ROTATION_SCALE for a in "xyz"], "XYZ").to_matrix()
+    return Matrix.Translation([p.get(a, 0) for a in "xyz"]) @ rotation.to_4x4()
+
+
+def _place_strip(owner, action, start, length, end=None):
+    """
+    Put an action that plays from start for length frames in the first NLA track of
+    owner where it fits. end crops it.
+    """
+    if hasattr(action, "use_frame_range"):  # Blender 3.1 and later
+        action.use_frame_range = True
+        action.frame_start, action.frame_end = start, start + max(length, 1)
+    data = owner.animation_data or owner.animation_data_create()
+    data.action = None
+    begin = int(round(start))
+    finish = begin + (min(length, end - start) if end is not None else length)
+    for track in data.nla_tracks:
+        if all(s.frame_end <= begin or s.frame_start >= finish for s in track.strips):
+            break
+    else:
+        track = data.nla_tracks.new()
+        track.name = "Sequence"
+    strip = track.strips.new(action.name, begin, action)
+    strip.extrapolation = "NOTHING"
+    if (
+        end is not None
+        and end - start < strip.action_frame_end - strip.action_frame_start
+    ):
+        strip.action_frame_end = strip.action_frame_start + (end - start)
+    action["glacier_strip"] = [strip.frame_start, strip.frame_end]
+    return strip
+
+
+def _key_curve(obj, path, index, data, first, length, scale, group):
+    """Key a ZCurve on obj (frames: first + t * length), with matching handles"""
+    obj.keyframe_insert(data_path=path, index=index, frame=first, group=group)
+    curve = next(
+        c
+        for c in fcurves(obj.animation_data.action, obj)
+        if c.data_path == path and c.array_index == index
+    )
+    points = curve.keyframe_points
+    while len(points):
+        points.remove(points[-1], fast=True)
+    points.add(len(data))
+    frames = [first + key[0] * length for key in data]
+    for i, (point, key) in enumerate(zip(points, data)):
+        point.co = frames[i], key[1] * scale
+        point.interpolation = "BEZIER"
+        point.handle_left_type = point.handle_right_type = "FREE"
+    for i, point in enumerate(points):
+        if i + 1 < len(data):
+            span = frames[i + 1] - frames[i]
+            out_slope, in_slope = seq.slopes(data, i)
+            point.handle_right = (
+                frames[i] + span / 3,
+                (data[i][1] + out_slope / 3) * scale,
+            )
+            points[i + 1].handle_left = (
+                frames[i + 1] - span / 3,
+                (data[i + 1][1] - in_slope / 3) * scale,
+            )
+        else:
+            point.handle_right = (point.co[0] + 1, point.co[1])
+        if i == 0:
+            point.handle_left = (point.co[0] - 1, point.co[1])
+    curve.update()
+
+
+def _curve_snapshot(obj, action):
+    """The keys of every curve of an action, to tell later which were edited"""
+    return {
+        "%s[%d]"
+        % (c.data_path, c.array_index): [
+            round(v, 5)
+            for p in c.keyframe_points
+            for v in (*p.co, *p.handle_left, *p.handle_right)
+        ]
+        for c in fcurves(action, obj)
+    }
+
+
+def _read_curve(obj, action, path, index, first, length, scale):
+    """ZCurve data from the keys of an action"""
+    curve = next(
+        (
+            c
+            for c in fcurves(action, obj)
+            if c.data_path == path and c.array_index == index
+        ),
+        None,
+    )
+    if curve is None or not len(curve.keyframe_points):
+        value = getattr(obj, path)[index] if index >= 0 else obj[path[2:-2]]
+        return [[0, value / scale, 0, 0, 0, 0, 0, value / scale]]
+    points = sorted(curve.keyframe_points, key=lambda p: p.co[0])
+    keys = []
+    for i, point in enumerate(points):
+        t = (point.co[0] - first) / length if length > 0 else 0.0
+        value = point.co[1] / scale
+        if i + 1 < len(points):
+            nxt = points[i + 1]
+            span = nxt.co[0] - point.co[0]
+            if point.interpolation == "CONSTANT":
+                out_slope = in_slope = 0.0
+            elif point.interpolation != "BEZIER":
+                out_slope = in_slope = (nxt.co[1] - point.co[1]) / scale
+            else:
+                dx = max(point.handle_right[0] - point.co[0], 1e-6)
+                out_slope = (point.handle_right[1] - point.co[1]) / dx * span / scale
+                dx = max(nxt.co[0] - nxt.handle_left[0], 1e-6)
+                in_slope = (nxt.co[1] - nxt.handle_left[1]) / dx * span / scale
+        else:
+            out_slope = in_slope = 0.0
+        keys.append((min(max(t, 0.0), 1.0), value, out_slope, in_slope))
+    return seq.from_keys(keys)
+
+
+def list_sequences(path):
+    try:
+        return seq.Sequence.list(seq.load(path))
+    except (OSError, ValueError, KeyError, AttributeError):
+        return []
+
+
+DRESS = "Glacier Actor"
+
+
+def dress_actor(actor, character):
+    """
+    Make every bone of the character armature that the actor armature also has copy its
+    transform, so a mesh rigged to the character plays the actor's animation. Bones the
+    actor doesn't have (the face) follow their parents. Returns the number of bones.
+    """
+    bones = {b.name.lower(): b.name for b in actor.pose.bones}
+    count = 0
+    for bone in character.pose.bones:
+        for constraint in [c for c in bone.constraints if c.name == DRESS]:
+            bone.constraints.remove(constraint)
+        name = bones.get(bone.name.lower())
+        if name is None:
+            continue
+        constraint = bone.constraints.new("COPY_TRANSFORMS")
+        constraint.name = DRESS
+        constraint.target = actor
+        constraint.subtarget = name
+        count += 1
+    return count
+
+
+def import_sequence(context, path, sequence_id, folder, keep_lengths=True):
+    """Returns a list of warnings"""
+    document = seq.load(path)
+    if sequence_id not in document.get("entities", {}):
+        raise SequenceError("Select a sequence of the file")
+    sequence = seq.Sequence(document, sequence_id)
+    resources = Resources(folder)
+    warnings = []
+    scene = context.scene
+    if context.object is not None and context.object.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+    # Frame rate of the animations, 30 if there are none
+    fps = 30.0
+    for group in sequence.all_groups():
+        for item in group.all_items("zmorphemebonesource", "zmorphemetrajectorysource"):
+            found = resources.find(item.resource, "MJBA")
+            if found:
+                fps = float(Mjba.load(found).fps)
+                break
+        else:
+            continue
+        break
+    first = 1
+    scene.render.fps = max(1, round(fps))
+    scene.render.fps_base = scene.render.fps / fps
+    scene.frame_start = first
+    scene.frame_end = first + max(1, int(round(sequence.duration * fps)))
+
+    def frame(seconds):
+        return first + seconds * fps
+
+    collection = bpy.data.collections.new(sequence.name)
+    scene.collection.children.link(collection)
+    layer = context.view_layer.layer_collection.children[collection.name]
+    context.view_layer.active_layer_collection = layer
+    origin = bpy.data.objects.new(sequence.name + " Origin", None)
+    origin.empty_display_type = "ARROWS"
+    origin.matrix_world = smatrix(sequence.origin)
+    collection.objects.link(origin)
+
+    cut_cameras = {
+        seq.ref_key(seq.prop(i.entity, "m_pCamera")) for i in sequence.camera_cuts()
+    }
+    by_target = {}
+    for group in sequence.all_groups():
+        target = seq.ref_key(group.target)
+        bone_items = group.all_items("zmorphemebonesource")
+        motion_items = group.all_items("zmorphemetrajectorysource")
+        euler_items = group.all_items("zeulerangletrajectorysource")
+        fov_tracks = [
+            t
+            for t in group.tracks
+            if t.kind == "zentitypropertytrack" and t.property_name == "m_fFovYDeg"
+        ]
+        is_camera = bool(fov_tracks) or target in cut_cameras
+        obj, rig = None, None
+
+        def place(obj, space):
+            if space != "CSPACE_OBJECT_TO_WORLD":
+                obj.parent = origin
+            for c in obj.users_collection:
+                if c != collection:
+                    c.objects.unlink(obj)
+            if collection not in obj.users_collection:
+                collection.objects.link(obj)
+
+        # Animations (MJBA): the bones, and the root motion that goes with them
+        animated = bone_items or motion_items
+        for item in animated:
+            mjba_path = resources.find(item.resource, "MJBA")
+            if mjba_path is None:
+                warnings.append(
+                    "%s: no %s.MJBA in the resource folder" % (group.name, item.resource)
+                )
+                continue
+            motion = (
+                item
+                if item.kind == "zmorphemetrajectorysource"
+                else next(
+                    (
+                        m
+                        for m in motion_items
+                        if m.resource == item.resource
+                        and abs(m.start - item.start) < 1e-3
+                    ),
+                    None,
+                )
+            )
+            if item.kind == "zmorphemetrajectorysource" and any(
+                b.resource == item.resource and abs(b.start - item.start) < 1e-3
+                for b in bone_items
+            ):
+                continue  # imported with its bone item
+            fov_item = next(
+                (
+                    i
+                    for t in fov_tracks
+                    for i in t.items
+                    if i.kind == "zmorphemefovsource" and i.resource == item.resource
+                ),
+                None,
+            )
+            try:
+                mrtr_path = bl_animation.find_rig(mjba_path, Mjba.load(mjba_path))
+            except MjbaError:
+                mrtr_path = ""
+            if not mrtr_path:
+                warnings.append("%s: no MRTR for %s" % (group.name, item.resource))
+                continue
+            start = frame(item.start)
+            obj, item_warnings = bl_animation.import_animation(
+                context,
+                obj,
+                mjba_path,
+                mrtr_path,
+                keep_lengths,
+                root_motion=motion is not None,
+                first_frame=start,
+                scene_settings=False,
+                face_preview=False,
+            )
+            warnings += ["%s: %s" % (group.name, w) for w in item_warnings]
+            obj.name = group.name
+            action = obj.animation_data.action
+            action[ITEMS] = list(dict.fromkeys(i.id for i in (item, motion) if i))
+            action["glacier_resource"] = item.resource
+            end = start + item.duration * fps
+            length = action["glacier_frames"] - 1
+            _place_strip(obj, action, start, length, end)
+            camera = find_camera(obj)
+            if (
+                camera is not None
+                and camera.animation_data
+                and camera.animation_data.action
+            ):
+                camera_action = camera.animation_data.action
+                camera_action[ITEMS] = [fov_item.id] if fov_item else []
+                _place_strip(camera, camera_action, start, length, end)
+            place(
+                obj,
+                seq.prop(
+                    (motion or item).entity,
+                    "m_eCoordinateSpace",
+                    "CSPACE_SEQUENCE_ORIGIN",
+                ),
+            )
+        if obj is not None:
+            rig = obj
+
+        # Curves (Euler angle trajectories)
+        if euler_items and obj is None:
+            if is_camera:
+                obj = bpy.data.objects.new(group.name, bpy.data.cameras.new(group.name))
+                obj.data.clip_start, obj.data.clip_end = 0.05, 5000
+                setup_fov(obj)
+            else:
+                obj = bpy.data.objects.new(group.name, None)
+                obj.empty_display_type = "ARROWS"
+            collection.objects.link(obj)
+            obj.rotation_mode = "XYZ"
+        for item in euler_items:
+            if rig is not None:
+                warnings.append(
+                    "%s: curves on an animated entity are left as they are" % group.name
+                )
+                break
+            start, length = frame(item.start), item.duration * fps
+            action = bl_animation.new_action(
+                obj, "%s %s" % (group.name, item.entity.get("name", item.id))
+            )
+            for (data_path, index), name in zip(EULER_PATHS, EULER):
+                scale = _scale(data_path)
+                data = (seq.prop(item.entity, name) or {}).get("data") or [
+                    [0, 0, 0, 0, 0, 0, 0, 0]
+                ]
+                _key_curve(
+                    obj, data_path, index, data, start, length, scale, "Trajectory"
+                )
+            action[ITEMS] = [item.id]
+            action["glacier_euler"] = item.id
+            action["glacier_keys"] = json.dumps(_curve_snapshot(obj, action))
+            _place_strip(obj, action, start, length)
+            # The game moves an entity by curves in the world, whatever their coordinate space says.
+            place(obj, "CSPACE_OBJECT_TO_WORLD")
+
+        # Field of view curves of cameras
+        camera = (
+            obj
+            if obj is not None and obj.type == "CAMERA"
+            else (
+                find_camera(obj) if obj is not None and obj.type == "ARMATURE" else None
+            )
+        )
+        for track in fov_tracks:
+            for item in track.items:
+                if item.kind != "zfloatcurvesource" or camera is None:
+                    continue
+                start, length = frame(item.start), item.duration * fps
+                action = bl_animation.new_action(camera, "%s FoV" % group.name)
+                data = (seq.prop(item.entity, "m_curve") or {}).get("data") or [
+                    [0, 45, 0, 0, 0, 0, 0, 45]
+                ]
+                camera[FOV] = float(data[0][1])
+                _key_curve(
+                    camera, '["%s"]' % FOV, -1, data, start, length, 1.0, "Field of View"
+                )
+                action[ITEMS] = [item.id]
+                action["glacier_fov_curve"] = item.id
+                action["glacier_keys"] = json.dumps(_curve_snapshot(camera, action))
+                _place_strip(camera, action, start, length)
+
+        if obj is None and is_camera:
+            # A camera without animation, placed where the scene has it
+            obj = bpy.data.objects.new(group.name, bpy.data.cameras.new(group.name))
+            setup_fov(obj)
+            collection.objects.link(obj)
+            entity = (
+                document["entities"].get(group.target)
+                if isinstance(group.target, str)
+                else None
+            )
+            if entity:
+                obj.matrix_world = smatrix(seq.prop(entity, "m_mTransform"))
+                setup_fov(obj, seq.prop(entity, "m_fFovYDeg", 45.0))
+        if obj is None:
+            obj = bpy.data.objects.new(group.name, None)
+            collection.objects.link(obj)
+        obj[TARGET] = json.dumps(group.target)
+        obj[GROUP] = group.id
+        camera = find_camera(obj) if obj.type == "ARMATURE" else None
+        if camera is not None:
+            camera.name = group.name + " Camera"
+            camera[TARGET] = obj[TARGET]  # what camera cuts refer to
+        by_target[target] = camera or obj
+
+    # Cameras that are cut to but not animated by the sequence
+    for ref in cut_cameras:
+        if ref in by_target:
+            continue
+        reference = json.loads(ref) if ref and ref.startswith("{") else ref
+        entity = (
+            document["entities"].get(reference) if isinstance(reference, str) else None
+        )
+        name = (
+            (entity or {}).get("name")
+            or (reference.get("exposedEntity") if isinstance(reference, dict) else None)
+            or "Camera"
+        )
+        obj = bpy.data.objects.new(name, bpy.data.cameras.new(name))
+        setup_fov(obj, seq.prop(entity, "m_fFovYDeg", 45.0) if entity else 45.0)
+        if entity:
+            obj.matrix_world = smatrix(seq.prop(entity, "m_mTransform"))
+        else:
+            warnings.append("Camera %s is in another file, place it by hand" % name)
+        collection.objects.link(obj)
+        obj[TARGET] = json.dumps(reference)
+        by_target[ref] = obj
+
+    # Camera cuts: timeline markers that switch the active camera
+    cuts = []
+    for item in sequence.camera_cuts():
+        camera = by_target.get(seq.ref_key(seq.prop(item.entity, "m_pCamera")))
+        marker = scene.timeline_markers.new(
+            "Cut %s" % (camera.name if camera else "?"),
+            frame=int(round(frame(item.start))),
+        )
+        marker.camera = camera
+        cuts.append([item.id, marker.frame])
+        if camera is not None and scene.camera is None:
+            scene.camera = camera
+    events = []
+    for item in sequence.event_items():
+        marker = scene.timeline_markers.new(
+            "Event %s" % item.entity.get("name", item.id),
+            frame=int(round(frame(item.start))),
+        )
+        events.append([item.id, marker.name, marker.frame])
+    if cuts:
+        first_cut = min(cuts, key=lambda c: c[1])
+        marker = next(
+            m for m in scene.timeline_markers if m.frame == first_cut[1] and m.camera
+        )
+        scene.camera = marker.camera
+
+    scene[SEQUENCE] = json.dumps(
+        {
+            "path": os.path.abspath(path),
+            "id": sequence_id,
+            "fps": fps,
+            "first": first,
+            "cuts": cuts,
+            "events": events,
+            "end": scene.frame_end,
+        }
+    )
+    scene.frame_set(first)
+    return warnings
+
+
+def _time(frame_value, info):
+    return (frame_value - info["first"]) / info["fps"]
+
+
+def export_sequence(context, path):
+    """Write the timing, curves and camera cuts back to the sequence file"""
+    scene = context.scene
+    if SEQUENCE not in scene.keys():
+        raise SequenceError("Import a sequence first")
+    info = json.loads(scene[SEQUENCE])
+    document = seq.load(info["path"])
+    pretty = seq.is_pretty(info["path"])
+    sequence = seq.Sequence(document, info["id"])
+    fps = info["fps"]
+    items = {}
+    for group in sequence.all_groups():
+        for track in group.tracks:
+            for item in track.items:
+                items[item.id] = (item, track)
+    changed = 0
+
+    if scene.frame_end != info["end"]:
+        sequence.set_duration(_time(scene.frame_end, info))
+        changed += 1
+
+    for obj in scene.objects:
+        data = obj.animation_data
+        if data is None:
+            continue
+        for track in data.nla_tracks:
+            for strip in track.strips:
+                action = strip.action
+                if action is None:
+                    continue
+                ids = [str(i) for i in action.get(ITEMS, [])]
+                imported = action.get("glacier_strip")
+                if imported is None:
+                    continue
+                old_length = imported[1] - imported[0]
+                new_length = strip.frame_end - strip.frame_start
+                moved = abs(strip.frame_start - imported[0]) > 1e-4
+                resized = abs(new_length - old_length) > 1e-4
+                snapshot = _curve_snapshot(obj, action)
+                old_snapshot = json.loads(action.get("glacier_keys", "{}"))
+                # Times of the keys, 0..1 of the strip
+                first = strip.action_frame_start
+                span = strip.action_frame_end - strip.action_frame_start
+
+                def edited(data_path, index):
+                    key = "%s[%d]" % (data_path, index)
+                    return resized or snapshot.get(key) != old_snapshot.get(key)
+
+                for item_id in ids:
+                    if item_id not in items:
+                        continue
+                    item = items[item_id][0]
+                    if moved or resized:
+                        item.set_time(
+                            item.start + (strip.frame_start - imported[0]) / fps,
+                            item.duration + (new_length - old_length) / fps,
+                        )
+                        changed += 1
+                    if action.get("glacier_euler") == item_id:
+                        for (data_path, index), name in zip(EULER_PATHS, EULER):
+                            if not edited(data_path, index):
+                                continue
+                            scale = _scale(data_path)
+                            curve = _read_curve(
+                                obj, action, data_path, index, first, span, scale
+                            )
+                            seq.set_prop(item.entity, name, {"data": curve}, "ZCurve")
+                            changed += 1
+                    fov_path = '["%s"]' % FOV
+                    if action.get("glacier_fov_curve") == item_id and edited(fov_path, 0):
+                        curve = _read_curve(obj, action, fov_path, -1, first, span, 1.0)
+                        seq.set_prop(item.entity, "m_curve", {"data": curve}, "ZCurve")
+                        changed += 1
+
+    # Camera cuts
+    markers = sorted(
+        [m for m in scene.timeline_markers if m.camera is not None], key=lambda m: m.frame
+    )
+    old = [(i, f) for i, f in info.get("cuts", [])]
+    now = [(None, m.frame, m.camera) for m in markers]
+    same = (
+        len(old) == len(now)
+        and all(o[1] == n[1] for o, n in zip(old, now))
+        and all(
+            seq.ref_key(seq.prop(sequence.entities[o[0]], "m_pCamera"))
+            == seq.ref_key(json.loads(n[2].get(TARGET, "null")))
+            for o, n in zip(old, now)
+            if o[0] in sequence.entities
+        )
+    )
+    if not same and markers:
+        cuts = []
+        for n, marker in enumerate(markers):
+            target = marker.camera.get(TARGET) or (
+                marker.camera.parent.get(TARGET) if marker.camera.parent else None
+            )
+            if target is None:
+                raise SequenceError(
+                    'Camera "%s" isn\'t an entity of the sequence' % marker.camera.name
+                )
+            end = markers[n + 1].frame if n + 1 < len(markers) else scene.frame_end
+            cuts.append(
+                (
+                    _time(marker.frame, info),
+                    (end - marker.frame) / fps,
+                    json.loads(target),
+                )
+            )
+        sequence.set_camera_cuts(cuts)
+        changed += 1
+
+    # Events
+    for item_id, name, frame_value in info.get("events", []):
+        marker = scene.timeline_markers.get(name)
+        if (
+            marker is not None
+            and marker.frame != frame_value
+            and item_id in sequence.entities
+        ):
+            item = seq.Item(item_id, sequence.entities[item_id])
+            item.set_time(_time(marker.frame, info), item.duration)
+            changed += 1
+
+    seq.save(document, path, pretty)
+    return changed
+
+
+ACTOR_TARGET = "glacier_actor_target"  # the entity an armature plays in a new sequence
+ACTOR_RETURN = "glacier_actor_return"  # whether it goes back to where it was afterwards
+
+
+def _world_curves(obj, scene, first, length):
+    """ZCurves of where obj is in the world at every frame of the scene range, straight from one frame to the next"""
+    frame = scene.frame_current
+    values = []
+    euler = None
+    try:
+        for f in range(first, first + length + 1):
+            scene.frame_set(f)
+            matrix = obj.matrix_world
+            euler = matrix.to_euler("XYZ", euler) if euler is not None else matrix.to_euler("XYZ")
+            values.append(list(matrix.translation) + [a / ROTATION_SCALE for a in euler])
+    finally:
+        scene.frame_set(frame)
+    curves = {}
+    for channel, name in enumerate(EULER):
+        keys = []
+        for i, row in enumerate(values):
+            slope = values[i + 1][channel] - row[channel] if i + 1 < len(values) else 0.0
+            keys.append((i / length, row[channel], slope, slope))
+        if all(abs(key[1] - keys[0][1]) < 1e-5 for key in keys):
+            keys = [(0.0, keys[0][1], 0.0, 0.0)]
+        curves[name] = seq.from_keys(keys)
+    return curves
+
+
+def _object_curves(obj, first, length, origin, scene=None):
+    """ZCurves of the location (meters) and rotation (degrees) of obj over the scene range, in the world: the game
+    leaves the sequence's origin out of curves. Keys relative to an origin that is not where the world's is are
+    turned into the world's: as they are when the origin is turned only about Z, else at every frame."""
+    action = obj.animation_data.action if obj.animation_data else None
+    if obj.rotation_mode != "XYZ":
+        raise SequenceError(
+            '"%s": set its rotation mode to XYZ Euler, the way sequences store rotations'
+            % obj.name
+        )
+    curves = {}
+    for (data_path, index), name in zip(EULER_PATHS, EULER):
+        scale = _scale(data_path)
+        if action is None:
+            value = getattr(obj, data_path)[index] / scale
+            curves[name] = [[0, value, 0, 0, 0, 0, 0, value]]
+        else:
+            curves[name] = _read_curve(obj, action, data_path, index, first, length, scale)
+    if obj.parent != origin:
+        raise SequenceError(
+            '"%s": parent it to "%s", so its keys are relative to where the sequence plays'
+            % (obj.name, origin.name if origin else "nothing")
+        )
+    if obj.parent is not None and any(
+        abs(obj.matrix_parent_inverse[i][j] - (i == j)) > 1e-5 for i in range(4) for j in range(4)
+    ):
+        raise SequenceError(
+            '"%s": parent it with Object (Without Inverse), so its location is relative to '
+            "the origin" % obj.name
+        )
+    if origin is None or _is_identity(origin.matrix_world):
+        return curves
+    return _turned_curves(curves, origin.matrix_world) or (
+        _world_curves(obj, scene, first, length) if scene is not None else curves
+    )
+
+
+def _turned_curves(curves, origin):
+    """The curves, relative to an origin turned only about Z, in the world, with their keys as they are; None when
+    the origin is turned otherwise, or the X and Y curves have keys at different times"""
+    euler = origin.to_euler("XYZ")
+    if abs(euler.x) > 1e-6 or abs(euler.y) > 1e-6 or abs(origin.to_scale().length - 3 ** 0.5) > 1e-5:
+        return None
+    x, y = curves["m_CurveX"], curves["m_CurveY"]
+    if [k[0] for k in x] != [k[0] for k in y]:
+        return None
+    c, s = math.cos(euler.z), math.sin(euler.z)
+    t = origin.translation
+
+    def combine(a, wa, b=None, wb=0.0, offset=0.0):
+        # A key is [time, value, c5, c4, c3, c2, c1, c0]: all but the time is linear in the curve, and an offset
+        # adds to the value and c0.
+        keys = []
+        for i, ka in enumerate(a):
+            kb = b[i] if b is not None else [0.0] * len(ka)
+            key = [ka[0]] + [wa * va + wb * vb for va, vb in zip(ka[1:], kb[1:])]
+            key[1] += offset
+            key[7] += offset
+            keys.append(key)
+        return keys
+
+    turned = dict(curves)
+    turned["m_CurveX"] = combine(x, c, y, -s, t.x)
+    turned["m_CurveY"] = combine(x, s, y, c, t.y)
+    turned["m_CurveZ"] = combine(curves["m_CurveZ"], 1.0, offset=t.z)
+    turned["m_CurveRotZ"] = combine(curves["m_CurveRotZ"], 1.0, offset=euler.z / ROTATION_SCALE)
+    return turned
+
+
+def _is_identity(matrix):
+    return all(abs(matrix[i][j] - (i == j)) < 1e-6 for i in range(4) for j in range(4))
+
+
+def _actor_strip(obj):
+    """The NLA strip an actor of a new sequence plays, or None when its action is not in the NLA"""
+    data = obj.animation_data
+    if data is None or data.action is not None and not data.use_tweak_mode:
+        return None
+    strips = [s for t in data.nla_tracks if not t.mute for s in t.strips if s.action and not s.mute]
+    return min(strips, key=lambda s: s.frame_start) if strips else None
+
+
+def _animation_hash(obj):
+    """The runtime ID of the animation last imported on obj, from its file name"""
+    strip = _actor_strip(obj)
+    action = strip.action if strip else obj.animation_data.action if obj.animation_data else None
+    for value in (action.get("glacier_mjba") if action else None, obj.get("glacier_mjba")):
+        name = os.path.basename(str(value or "")).split(".")[0].upper()
+        if len(name) == 16 and all(c in "0123456789ABCDEF" for c in name):
+            return name
+    return None
+
+
+def _entity_reference(text):
+    text = (text or "").strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        return json.loads(text)
+    return text
+
+
+def new_sequence(context, path, name, collection=None, letterbox_fade=0.0):
+    """
+    Writes a new sequence named name to path (added to it, or a new .entity.json): every
+    camera of the collection becomes a camera moved by curves, every armature with an
+    imported animation and an actor entity plays it, and every timeline marker bound to a
+    camera is a camera cut. An actor plays for as long as its NLA strip, or the whole
+    sequence without one, and stands where its empty is if it is parented to one other
+    than the origin. letterbox_fade: the seconds the letterbox takes to fade out at the
+    end. Returns (sequence id, warnings).
+    """
+    scene = context.scene
+    collection = collection or context.collection
+    objects = list(collection.all_objects)
+    fps = scene.render.fps / scene.render.fps_base
+    first, last = scene.frame_start, scene.frame_end
+    length = max(1, last - first)
+    duration = length / fps
+    origin = next(
+        (o for o in objects if o.type == "EMPTY" and o.name.endswith(" Origin")), None
+    )
+    origin_transform = None
+    if origin is not None:
+        rotation = [a / ROTATION_SCALE for a in origin.matrix_world.to_euler("XYZ")]
+        origin_transform = seq.transform(rotation, origin.matrix_world.translation)
+
+    if os.path.isfile(path):
+        document = seq.load(path)
+        pretty = seq.is_pretty(path)
+    else:
+        document = seq.new_document(name)
+        pretty = True
+    builder = seq.SequenceBuilder(
+        document, name, duration, origin_transform, letterbox_fade=letterbox_fade
+    )
+    warnings = []
+
+    def actor_space(obj):
+        # An actor parented to the origin moves with its keys from there; any other plays
+        # where it stands in the game
+        if origin is not None and obj.parent == origin:
+            return "CSPACE_SEQUENCE_ORIGIN"
+        return "CSPACE_CHARACTER_RELATIVE"
+
+    cameras = {}
+    for obj in objects:
+        if obj.type != "CAMERA" or (obj.parent is not None and obj.parent.type == "ARMATURE"):
+            continue
+        if FOV not in obj.keys():
+            setup_fov(obj, math.degrees(obj.data.angle_y))
+        action = obj.animation_data.action if obj.animation_data else None
+        if action is not None:
+            fov = _read_curve(obj, action, '["%s"]' % FOV, -1, first, length, 1.0)
+        else:
+            fov = [[0, obj[FOV], 0, 0, 0, 0, 0, obj[FOV]]]
+        curves = _object_curves(obj, first, length, origin, scene)
+        cameras[obj.name] = builder.add_camera(obj.name, curves, fov, space="CSPACE_OBJECT_TO_WORLD")
+
+    for obj in objects:
+        if obj.type != "ARMATURE":
+            continue
+        target = _entity_reference(obj.get(ACTOR_TARGET))
+        resource = _animation_hash(obj)
+        if target is None:
+            continue
+        if not resource:
+            warnings.append(
+                '"%s": import its animation from an MJBA named by its hash (like '
+                "00908BF8682B6AB3.MJBA), so the sequence knows which animation to play" % obj.name
+            )
+            continue
+        strip = _actor_strip(obj)
+        start, end = first, last
+        if strip is not None:
+            start = max(first, int(round(strip.frame_start)))
+            end = min(last, int(round(strip.frame_end)))
+            if end <= start:
+                warnings.append('"%s": its strip is outside the scene\'s frame range' % obj.name)
+                continue
+        # An empty of its own is the mark an actor is moved to
+        mark = obj.parent is not None and obj.parent.type == "EMPTY" and obj.parent != origin
+        builder.add_actor(
+            obj.name,
+            target,
+            resource,
+            True,
+            actor_space(obj),
+            (start - first) / fps,
+            (end - start) / fps,
+            _world_curves(obj, scene, start, end - start) if mark else None,
+            bool(obj.get(ACTOR_RETURN)),
+        )
+
+    cuts = [
+        ((m.frame - first) / fps, cameras[m.camera.name])
+        for m in scene.timeline_markers
+        if m.camera is not None and m.camera.name in cameras
+    ]
+    if not cuts and cameras:
+        cuts = [(0.0, next(iter(cameras.values())))]
+        warnings.append("No camera markers: the first camera is shown the whole time")
+    builder.set_camera_cuts(cuts)
+    if not cameras:
+        warnings.append("The collection has no cameras")
+    seq.save(document, path, pretty)
+    return builder.id, warnings

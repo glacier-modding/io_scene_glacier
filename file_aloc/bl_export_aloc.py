@@ -4,6 +4,7 @@ import bmesh
 import numpy as np
 import mathutils as mu
 
+from . import bl_linked
 from . import format as aloc_format
 
 
@@ -39,7 +40,9 @@ def save_aloc(
         physics_collision_type = int(
             collection.prim_collection_properties.physics_collision_type
         )
-        if physics_data_type > 0 and physics_collision_type > 0:
+        if physics_data_type == aloc_format.PhysicsDataType.SHATTER_LINKED:
+            bl_linked.export_pieces(collection, filepath)
+        elif physics_data_type > 0 and physics_collision_type > 0:
             aloc = aloc_format.Physics()
             collision_settings = aloc_format.PhysicsCollisionSettings()
             collision_settings.data_type = physics_data_type
@@ -75,8 +78,9 @@ def save_aloc(
                     )
                     write_aloc = True
                 elif ob.name.startswith("CapsuleCollider"):
-                    radius = (ob.dimensions[0] + ob.dimensions[1]) / 4
-                    length = ob.dimensions[2]
+                    # along the X axis, with half the length of the cylinder
+                    radius = (ob.dimensions[1] + ob.dimensions[2]) / 4
+                    length = max(ob.dimensions[0] / 2 - radius, 0)
                     aloc.add_primitive_capsule(
                         radius,
                         length,

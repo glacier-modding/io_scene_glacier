@@ -388,11 +388,23 @@ class ArmatureMap:
             local.append(out[i] if parent < 0 else rigid_inverse(out[parent]) @ out[i])
         return np.stack(local, axis=1)
 
-    def trajectory_to_object(self, trajectory):
-        rotation = self.space @ quat_to_matrix(trajectory[:, :4]) @ self.space.T
-        return rigid(rotation, self.scale * trajectory[:, 4:7] @ self.space.T)
+    def origin(self, transform):
+        """
+        The 3x4 matrix of a MJBA (rows are the axes, the last one the position in
+        meters) as a 4x4 matrix in the space of the armature.
+        """
+        values = np.asarray(transform, float)
+        rotation = self.space @ values[:9].reshape(3, 3).T @ self.space.T
+        return rigid(rotation, self.scale * 100 * self.space @ values[9:12])
 
-    def object_to_trajectory(self, matrices):
+    def trajectory_to_object(self, trajectory, origin=None):
+        rotation = self.space @ quat_to_matrix(trajectory[:, :4]) @ self.space.T
+        matrices = rigid(rotation, self.scale * trajectory[:, 4:7] @ self.space.T)
+        return matrices if origin is None else origin @ matrices
+
+    def object_to_trajectory(self, matrices, origin=None):
+        if origin is not None:
+            matrices = rigid_inverse(origin) @ matrices
         u, _, vt = np.linalg.svd(matrices[:, :3, :3])
         rotation = self.space.T @ (u @ vt) @ self.space
         out = np.zeros((len(matrices), 8))
@@ -401,10 +413,63 @@ class ArmatureMap:
         return out
 
 
-def build_mjba(original, armature_map, pose, object_matrices, fps):
+    def scales_to_armature(self, scales):
+        """Bone scale track [frame, animated bone, 3] to {armature bone: [frame, 3]}"""
+        out = {}
+        for bone, i in self.bone_to_rig.items():
+            out[bone] = scales[:, self.anim_index[i]] @ np.abs(self.axes[bone])
+        return out
+
+    def scales_from_armature(self, scales):
+        """{armature bone: [frame, 3]} to a bone scale track [frame, animated bone, 3]"""
+        frames = len(next(iter(scales.values())))
+        out = np.ones((frames, len(self.mjba.bones), 3))
+        for bone, values in scales.items():
+            i = self.bone_to_rig.get(bone)
+            if i is not None:
+                out[:, self.anim_index[i]] = values @ np.abs(self.axes[bone]).T
+        return out
+
+
+def blank_mjba(rig):
+    """
+    A one frame MJBA in the rest pose of a rig, to start a new animation from. Every bone
+    but the first (CharacterWorldSpaceTM) is animated.
+    """
+    from .format import SOURCE_HEADER, Mjba
+
+    mjba = Mjba()
+    count = len(rig.names)
+    mjba.rig_bone_count = count
+    mjba.bones = list(range(1, count)) or [0]
+    rest = rig.rest[mjba.bones]
+    mjba.rotations = matrix_to_quat(rest[:, :3, :3])[None]
+    mjba.positions = rest[:, :3, 3][None]
+    mjba.uses_bind = np.zeros(len(mjba.bones), bool)
+    mjba.trajectory = np.array([[0, 0, 0, 1, 0, 0, 0, 0]], float)
+    mjba._header = SOURCE_HEADER
+    mjba.update_static()
+    return mjba
+
+
+def build_mjba(
+    original,
+    armature_map,
+    pose,
+    object_matrices,
+    fps,
+    fov=None,
+    scales=None,
+    face=None,
+    origin=None,
+):
     """
     Put a new animation in a copy of the original MJBA. object_matrices can be None to
-    keep the original root motion. Changes and returns original.
+    keep the original root motion, fov (degrees per frame) None to keep the original
+    field of view, scales ({armature bone: [frame, 3]}) None to keep the original bone
+    scales, face (names, [frame, channel] weights) None to keep the original facial
+    animation. origin is the 4x4 matrix that the object matrices start from.
+    Changes and returns original.
     """
     from .format import resample
 
@@ -427,12 +492,53 @@ def build_mjba(original, armature_map, pose, object_matrices, fps):
     if object_matrices is None:
         trajectory = resample(original.trajectory, frames)
     else:
-        trajectory = armature_map.object_to_trajectory(object_matrices)
+        trajectory = armature_map.object_to_trajectory(object_matrices, origin)
+        if frames == original.frame_count:
+            # Keep the exact values of the frames that weren't moved
+            near = (np.abs(trajectory[:, :4] - original.trajectory[:, :4]).max(1) < 2e-6) & (
+                np.abs(trajectory[:, 4:7] - original.trajectory[:, 4:7]).max(1) < 1e-3
+            )
+            trajectory[near] = original.trajectory[near]
 
     original.rotations, original.positions = rotations, positions
     original.trajectory = np.array(trajectory)
-    original.curve = resample(original.curve, frames)
-    original.scales = resample(original.scales, frames)
+    if fov is None:
+        original.curve = resample(original.curve, frames)
+    else:
+        original.curve = np.array(fov, "<f4")
+    if scales is not None:
+        new = armature_map.scales_from_armature(scales)
+        if original.scales.size or np.abs(new - 1).max() > 1e-4:
+            if original.scales.shape == new.shape and np.abs(new - original.scales).max() < 1e-5:
+                new = original.scales  # keep the exact values
+            original.scales = np.array(new, "<f4")
+        else:
+            original.scales = np.zeros((0, 0, 3), "<f4")
+    else:
+        original.scales = resample(original.scales, frames)
+
+    if face is not None:
+        names, weights = face
+        weights = np.asarray(weights, float).reshape(frames, len(names))
+        old = getattr(original, "face", None)
+        if (
+            old is not None
+            and list(old.names) == list(names)
+            and old.weights.shape == weights.shape
+            and np.abs(old.weights - weights).max() < 1e-5
+        ):
+            pass  # unchanged, the original bytes are kept
+        elif len(names):
+            from .face import FaceAnimation
+
+            original.face = FaceAnimation(names, weights)
+        else:
+            original.face = None
+    elif getattr(original, "face", None) is not None and original.face.frame_count != frames:
+        from .face import FaceAnimation
+
+        old = original.face
+        original.face = FaceAnimation(old.names, resample(old.weights, frames), old.ids)
     original.set_fps(fps)
     original.update_static()
     return original

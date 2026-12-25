@@ -61,16 +61,22 @@ class BoneConstraints:
     def __init__(self):
         self.bone_constraints = []
 
-    def read(self, br):
+    def read(self, br, game="HM3"):
         nr_constraints = br.readUInt()
 
         for constr in range(nr_constraints):
-            self.bone_constraints.append(BoneConstraintLookat())
+            if game == "KNT":
+                self.bone_constraints.append(KntBoneConstraintTwist())
+            else:
+                self.bone_constraints.append(BoneConstraintLookat())
             self.bone_constraints[constr].read(br)
 
-    def write(self, br):
-        br.writeUInt(len(self.bone_constraints))
-        for constr in self.bone_constraints:
+    def write(self, br, game="HM3"):
+        # Each game has its own kind of constraint, the others are left out
+        kind = KntBoneConstraintTwist if game == "KNT" else BoneConstraintLookat
+        kept = [c for c in self.bone_constraints if isinstance(c, kind)]
+        br.writeUInt(len(kept))
+        for constr in kept:
             constr.write(br)
 
     def nr_constraints(self):
@@ -81,6 +87,10 @@ class BoneConstraint:
     def __init__(self):
         self.type  # ubyte
         self.bone_index  # ubyte
+
+    def remap(self, bone):
+        """Changes the bone indices with @p bone, a function of the old index"""
+        self.bone_index = bone(self.bone_index)
 
 
 class BoneConstraintLookat(BoneConstraint):
@@ -117,7 +127,11 @@ class BoneConstraintLookat(BoneConstraint):
         self.target_parent_idx = self.target_parent_idx[:nr_targets]
         self.bone_targets_weights = self.bone_targets_weights[:nr_targets]
         self.target_pos = self.target_pos[:nr_targets]
-        self.target_pos = self.target_pos[:nr_targets]
+
+    def remap(self, bone):
+        self.bone_index = bone(self.bone_index)
+        self.up_node_parent_idx = bone(self.up_node_parent_idx)
+        self.target_parent_idx = [bone(i) for i in self.target_parent_idx]
 
     def write(self, br):
         br.writeUByte(self.type)
@@ -170,6 +184,35 @@ class BoneConstraintRotate(BoneConstraint):
         br.writeUByte(self.reference_bone_idx)
         br.writeUByte(0)
         br.writeFloat(self.twist_weight)
+
+
+class KntBoneConstraintTwist(BoneConstraint):
+    """
+    007 First Light's only constraint: a twist bone turns with a share (the weight, negative
+    to turn the other way) of the twist of a reference bone, as in the forearm and thigh
+    """
+
+    def __init__(self):
+        self.type = BoneConstrainType.ROTATION
+        self.bone_index = 0
+        self.reference_bone_idx = 0
+        self.twist_weight = 0.0
+
+    def read(self, br):
+        self.type = BoneConstrainType(br.readUShort())
+        self.bone_index = br.readUShort()
+        self.reference_bone_idx = br.readUInt()
+        self.twist_weight = br.readFloat()
+
+    def write(self, br):
+        br.writeUShort(self.type)
+        br.writeUShort(self.bone_index)
+        br.writeUInt(self.reference_bone_idx)
+        br.writeFloat(self.twist_weight)
+
+    def remap(self, bone):
+        self.bone_index = bone(self.bone_index)
+        self.reference_bone_idx = bone(self.reference_bone_idx)
 
 
 class PoseBoneHeader:
@@ -271,9 +314,15 @@ class BoneRig:
         self.names_list = []
         self.face_bone_indices = []
         self.bone_constraints = []
+        # HM3: HITMAN 2016, 2 and 3 (World of Assassination). KNT: 007 First Light, whose
+        # header has no bone map, which has no face poses and whose constraints twist bones
+        self.game = "HM3"
 
     def read(self, br):
-        br.seek(br.readUInt64())
+        header_offset = br.readUInt64()
+        br.file.seek(0, 2)
+        self.game = "KNT" if br.tell() - header_offset == 32 else "HM3"
+        br.seek(header_offset)
 
         number_of_bones = br.readUInt()
         number_of_animated_bones = br.readUInt()
@@ -285,7 +334,8 @@ class BoneRig:
 
         # invert_global_bones and bone_map are both unused (0) pointers likely leftover from an old version of the BoneRig
         invert_global_bones_offset = br.readUInt()
-        bone_map_offset = br.readUInt64()
+        if self.game == "HM3":
+            bone_map_offset = br.readUInt64()
 
         # reading data from the offsets
         br.seek(bone_definitions_offset)
@@ -305,7 +355,7 @@ class BoneRig:
 
         br.seek(bone_constraints_header_offset)
         self.bone_constraints = BoneConstraints()
-        self.bone_constraints.read(br)
+        self.bone_constraints.read(br, self.game)
 
         # read the pose_bone
         br.seek(pose_bone_header_offset)
@@ -346,46 +396,52 @@ class BoneRig:
         br.writeUInt64(420)  # PLACEHOLDER
         br.writeUInt64(0)  # padding
 
-        pose_bone_header = PoseBoneHeader()
-        pose_bone_header.pose_bone_array_offset = br.tell()
-        for pose_bone in self.pose_bones:
-            pose_bone.write(br)
+        if self.game == "KNT":
+            # First Light's BORGs have an empty pose header, and no face poses
+            pose_bone_header_offset = br.tell()
+            PoseBoneHeader().write(br)
+            br.align(16)
+        else:
+            pose_bone_header = PoseBoneHeader()
+            pose_bone_header.pose_bone_array_offset = br.tell()
+            for pose_bone in self.pose_bones:
+                pose_bone.write(br)
 
-        pose_bone_header.pose_bone_index_array_offset = br.tell()
-        br.writeUIntVec(self.pose_bone_indices)
-        br.align(16)
+            pose_bone_header.pose_bone_index_array_offset = br.tell()
+            br.writeUIntVec(self.pose_bone_indices)
+            br.align(16)
 
-        pose_bone_header.pose_entry_index_array_offset = br.tell()
-        br.writeUIntVec(self.pose_entry_index)
-        br.align(16)
+            pose_bone_header.pose_entry_index_array_offset = br.tell()
+            br.writeUIntVec(self.pose_entry_index)
+            br.align(16)
 
-        pose_bone_header.pose_bone_count_array_offset = br.tell()
-        br.writeUIntVec(self.pose_bone_count_array)
-        br.align(16)
+            pose_bone_header.pose_bone_count_array_offset = br.tell()
+            br.writeUIntVec(self.pose_bone_count_array)
+            br.align(16)
 
-        pose_bone_header.names_list_offset = br.tell()
-        for name in self.names_list:
-            br.writeCString(name)
-        br.align(16)
+            pose_bone_header.names_list_offset = br.tell()
+            for name in self.names_list:
+                br.writeCString(name)
+            br.align(16)
 
-        pose_bone_header.names_entry_index_array_offset = br.tell()
-        name_offset = 0
-        for name in self.names_list:
-            br.writeUInt(name_offset)
-            name_offset = name_offset + len(name) + 1
-        br.align(16)
+            pose_bone_header.names_entry_index_array_offset = br.tell()
+            name_offset = 0
+            for name in self.names_list:
+                br.writeUInt(name_offset)
+                name_offset = name_offset + len(name) + 1
+            br.align(16)
 
-        pose_bone_header.face_bone_index_array_offset = br.tell()
-        br.writeUIntVec(self.face_bone_indices)
-        br.align(16)
+            pose_bone_header.face_bone_index_array_offset = br.tell()
+            br.writeUIntVec(self.face_bone_indices)
+            br.align(16)
 
-        pose_bone_header.pose_bone_count_total = len(self.pose_bones)
-        pose_bone_header.pose_count = len(self.pose_entry_index)
-        pose_bone_header.face_bone_count = len(self.face_bone_indices)
+            pose_bone_header.pose_bone_count_total = len(self.pose_bones)
+            pose_bone_header.pose_count = len(self.pose_entry_index)
+            pose_bone_header.face_bone_count = len(self.face_bone_indices)
 
-        pose_bone_header_offset = br.tell()
-        pose_bone_header.write(br)
-        br.align(16)
+            pose_bone_header_offset = br.tell()
+            pose_bone_header.write(br)
+            br.align(16)
 
         bone_definitions_offset = br.tell()
         for bone in self.bone_definitions:
@@ -403,22 +459,29 @@ class BoneRig:
         br.align(16)
 
         bone_constraints_header_offset = br.tell()
-        self.bone_constraints.write(br)
+        self.bone_constraints.write(br, self.game)
         br.align(16)
 
         header_offset = br.tell()
         br.writeUInt(len(self.bone_definitions))  # number_of_bones
-        br.writeUInt(
-            len(self.bone_definitions) - self.bone_constraints.nr_constraints()
-        )  # number_of_animated_bones
+        if self.game == "KNT":
+            # First Light animates its twist bones too
+            br.writeUInt(len(self.bone_definitions))
+        else:
+            kept = sum(
+                isinstance(c, BoneConstraintLookat)
+                for c in self.bone_constraints.bone_constraints
+            )
+            br.writeUInt(len(self.bone_definitions) - kept)  # number_of_animated_bones
         br.writeUInt(bone_definitions_offset)
         br.writeUInt(bind_pose_offset)
         br.writeUInt(bind_pose_inv_global_mats_offset)
         br.writeUInt(bone_constraints_header_offset)
         br.writeUInt(pose_bone_header_offset)
         br.writeUInt(0)  # invert_global_bones_offset
-        br.writeUInt64(0)  # bone_map_offset
-        br.align(16)
+        if self.game != "KNT":
+            br.writeUInt64(0)  # bone_map_offset
+            br.align(16)
 
         br.seek(0)
         br.writeUInt64(header_offset)
