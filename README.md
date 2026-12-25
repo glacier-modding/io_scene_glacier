@@ -33,12 +33,20 @@ The addon supports the following formats:
 *Support for more formats or titles may be added in the future*
 
 A whole outfit can be imported at once from its entity JSON, onto one armature (*File > Import > Glacier Outfit*). This
-gets the meshes and textures from the game with `rpkg-cli` and `HMTextureTools`, which come with Simple Mod Framework.
+gets the meshes and textures from the game with `rpkg-cli`, the command line version of
+[RPKG Tool](https://github.com/glacier-modding/RPKG-Tool/releases/latest), and `HMTextureTools` of
+[TonyTools](https://github.com/AnthonyFuller/TonyTools/releases/latest). Unpack both to a folder in that of the game, such as
+`HITMAN 3\Tools`, or set their paths in the preferences of the add-on. If Simple Mod Framework 2 is still in the folder of
+the game, those that it came with are found too.
 The armature also gets the rig (MRTR) that the game's animations of people are made for, to import or make animations.
 
+Entity JSONs, materials and textures are exported in the formats of Simple Mod Framework 3 and GlacierKit 2. Outfits and
+sequences can also be imported from the entity JSONs of the versions before.
+
 Files that are named by their hash are exported with what they refer to, such as the rig of an animation: new ones as
-`.meta.json` for Simple Mod Framework 2, and as `.metadata.json` for version 3. Keep both next to the file in the mod. An
-edited mesh or animation of the game gets the `.metadata.json` too, from the `.meta` or `.meta.json` next to the file it was
+`.metadata.json` for Simple Mod Framework 3, and as `.meta.json` for RPKG Tool and version 2. Only the `.metadata.json` has to
+be next to the file in the mod. An
+edited mesh or animation of the game gets a `.metadata.json` too, from the `.meta` or `.meta.json` next to the file it was
 imported from, as version 3 needs it even when the file replaces one of the game.
 
 AI behavior trees, which decide what NPCs do, can be seen, edited and made in the *AI Behavior Tree* editor. Its *Behavior
@@ -46,18 +54,16 @@ Tree* menu imports the trees of Hitman 3 from the game or from a file, exports t
 dog that follows 47, a partner who fights beside him from cover, or one for the guards so that they fight the partner too.
 They can also be exported and imported as `.behavior.txt`, the text of
 [hitman-behavior](https://github.com/atampy25/hitman-behavior). Simple Mod Framework 3 takes it in a content folder in place
-of the `.aibz`, and GlacierKit 3.2 extracts the trees of the game as it.
+of the `.aibz`, and GlacierKit extracts the trees of the game as it.
 
 To use a tree in a scene:
 
-1. Export it as an `.aibz` with *Entity for Scenes*. The files go in a chunk folder of the mod, along with the
+1. Export it as an `.aibz` with *Entity for Scenes*. The files go in the content folder of the mod, along with the
    `_behavior.entity.json`, which has the tree and what starts it.
 2. Use *Copy Entity for a Scene* and paste that into the entity JSON of the scene. Set `m_pActor` to the NPC, and the others
    to what the tree uses: *Cover 1* to *3* of the partner are entities at places to fight from, such as behind a desk, and
    can be left empty. *Partner* of the guards is the NPC of the partner.
 3. Trigger its *Promote* pin when the NPC should start to use the tree.
-4. If the scene isn't in the chunk that has the class of behavior trees (`0028607138892D70`), add that to the `dependencies`
-   of the mod's manifest with the `toChunk` of the scene, or the game crashes when it loads the scene.
 
 The game's own steps for gunfights only work against 47. *Cover Fight Season Two* crashes the game when the NPC fights
 someone else, so the examples aim, shoot and duck with steps of their own.

@@ -7,6 +7,10 @@ from bpy_extras.io_utils import ImportHelper
 ADDON = __package__.rpartition(".")[0]
 # Metres between the outfits of a kit
 OUTFIT_SPACING = 1.5
+DOWNLOADS = {
+    "rpkg-cli": "https://github.com/glacier-modding/RPKG-Tool/releases/latest",
+    "HMTextureTools": "https://github.com/AnthonyFuller/TonyTools/releases/latest",
+}
 
 
 class GlacierPreferences(bpy.types.AddonPreferences):
@@ -20,15 +24,15 @@ class GlacierPreferences(bpy.types.AddonPreferences):
     )
     rpkg_cli: StringProperty(
         name="rpkg-cli",
-        description="Path to rpkg-cli.exe, which comes with RPKG Tool. "
-        "Leave empty to use that of Simple Mod Framework",
+        description="Path to rpkg-cli.exe, the command line version of RPKG Tool. "
+        "Leave empty to use the one in the folder of the game or in a folder in that",
         subtype="FILE_PATH",
     )
 
     texture_tool: StringProperty(
         name="HMTextureTools",
         description="Path to HMTextureTools.exe, for the textures of outfits. "
-        "Leave empty to use the one beside rpkg-cli, as Simple Mod Framework has it",
+        "Leave empty to use the one beside rpkg-cli, in the folder of the game or in a folder in that",
         subtype="FILE_PATH",
     )
 
@@ -37,9 +41,9 @@ class GlacierPreferences(bpy.types.AddonPreferences):
         from . import rpkg
 
         runtime = bpy.path.abspath(self.runtime) if self.runtime else rpkg.find_runtime()
-        cli = bpy.path.abspath(self.rpkg_cli) if self.rpkg_cli else rpkg.find_cli(runtime)
+        cli = bpy.path.abspath(self.rpkg_cli) if self.rpkg_cli else rpkg.find_tool(runtime, rpkg.CLI)
         tool = bpy.path.abspath(self.texture_tool) if self.texture_tool else ""
-        return runtime, cli, tool or rpkg.find_texture_tool(cli) or rpkg.find_texture_tool(rpkg.find_cli(runtime))
+        return runtime, cli, tool or rpkg.find_tool(runtime, rpkg.TEXTURE_TOOL, cli)
 
     def draw(self, context):
         layout = self.layout
@@ -50,6 +54,8 @@ class GlacierPreferences(bpy.types.AddonPreferences):
         for label, path in zip(("Runtime folder", "rpkg-cli", "HMTextureTools"), self.paths()):
             exists = os.path.exists(path)
             layout.label(text="Using " + path if exists else label + " not found", icon="CHECKMARK" if exists else "ERROR")
+            if not exists and label in DOWNLOADS:
+                layout.operator("wm.url_open", text="Download " + label, icon="URL").url = DOWNLOADS[label]
 
 
 class ImportOutfit(bpy.types.Operator, ImportHelper):

@@ -1,8 +1,9 @@
 """
 Gets the files of the game with rpkg-cli, the command line version of RPKG Tool, and converts textures with
-HMTextureTools. Both come with Simple Mod Framework.
+HMTextureTools of TonyTools. Both have downloads of their own, and version 2 of Simple Mod Framework came with them.
 """
 
+import glob
 import hashlib
 import os
 import re
@@ -14,6 +15,8 @@ from ..glacier_meta import read_references
 
 # What Simple Mod Framework 3 has for the entities of materials and aspects, which are not in QuickEntity's format
 NOT_TEMPLATES = (".material.entity.json", ".aspect.entity.json")
+CLI = "rpkg-cli.exe"
+TEXTURE_TOOL = "HMTextureTools.exe"
 GAMES = ("HITMAN 3", "HITMAN2", "HITMAN™", "HITMAN")
 TEXTURE_FILE = re.compile(r"([0-9A-F]{16})\.(TEXT|TEXD)", re.IGNORECASE)
 RESOURCE_FILE = re.compile(r"([0-9A-F]{16})\.(PRIM|BORG|MRTR)", re.IGNORECASE)
@@ -49,16 +52,16 @@ def find_runtime():
     return ""
 
 
-def find_cli(runtime):
-    """The rpkg-cli that comes with Simple Mod Framework in the folder of the game, or \"\""""
-    path = os.path.join(os.path.dirname(runtime), "Simple Mod Framework", "Third-Party", "rpkg-cli.exe")
-    return path if runtime and os.path.isfile(path) else ""
-
-
-def find_texture_tool(cli):
-    """Returns "" when there is no HMTextureTools beside rpkg-cli"""
-    path = os.path.join(os.path.dirname(cli), "HMTextureTools.exe")
-    return path if cli and os.path.isfile(path) else ""
+def find_tool(runtime, name, beside=""):
+    """
+    The path of a program that is in the same folder as @p beside, in the folder of the game, in a folder in that, or in
+    the Third-Party folder of one as Simple Mod Framework 2 has it, or \"\"
+    """
+    folders = [os.path.dirname(beside)] if beside else []
+    if runtime:
+        game = glob.escape(os.path.dirname(os.path.normpath(runtime)))
+        folders += [f for p in ("", "*", os.path.join("*", "Third-Party")) for f in sorted(glob.glob(os.path.join(game, p)))]
+    return next((p for p in (os.path.join(f, name) for f in folders) if os.path.isfile(p)), "")
 
 
 def _texture_game(runtime):
@@ -80,7 +83,10 @@ class Extractor:
         if not os.path.isdir(runtime):
             raise OutfitError("Set the Runtime folder of the game in the preferences of the add-on")
         if not os.path.isfile(cli):
-            raise OutfitError("Set the path of rpkg-cli.exe, which comes with RPKG Tool, in the preferences of the add-on")
+            raise OutfitError(
+                "Put rpkg-cli, the command line version of RPKG Tool, in a folder in that of the game, or set its path in "
+                "the preferences of the add-on"
+            )
         self.cli = cli
         self.texture_tool = texture_tool
         self.runtime = os.path.normpath(runtime)
