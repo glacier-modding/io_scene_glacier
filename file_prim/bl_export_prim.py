@@ -1733,16 +1733,24 @@ def get_vertices_and_indices(blender_obj):
 
 def save_texture(image, output_path, text, texd, kind, render_format):
     """Saves an image as a PNG, with the texture.json that Simple Mod Framework makes a texture of it by"""
-    settings = bpy.context.scene.render.image_settings
-    names = ("file_format", "color_mode", "color_depth")
-    old = [getattr(settings, name) for name in names]
+    pixels = np.empty(len(image.pixels), dtype=np.float32)
+    image.pixels.foreach_get(pixels)
+    if image.is_float and not image.colorspace_settings.is_data:
+        # The colors of float images are linear, those of a PNG sRGB
+        colors = np.clip(pixels.reshape(-1, 4)[:, :3], 0.0, 1.0)
+        pixels.reshape(-1, 4)[:, :3] = np.where(
+            colors <= 0.0031308, colors * 12.92, 1.055 * colors ** (1 / 2.4) - 0.055
+        )
+    # Not save_render of the image, which changes the colors by the view transform of the scene
+    png = bpy.data.images.new(image.name, image.size[0], image.size[1], alpha=True)
     try:
-        for name, value in zip(names, ("PNG", "RGBA", "8")):
-            setattr(settings, name, value)
-        image.save_render(os.fsdecode(output_path))
+        png.alpha_mode = "CHANNEL_PACKED"
+        png.pixels.foreach_set(pixels)
+        png.filepath_raw = os.fsdecode(output_path)
+        png.file_format = "PNG"
+        png.save()
     finally:
-        for name, value in zip(names, old):
-            setattr(settings, name, value)
+        bpy.data.images.remove(png)
     texture = {"text": text, "texd": texd, "type": kind, "format": render_format}
     with open(os.path.splitext(os.fsdecode(output_path))[0] + ".json", "w", encoding="utf-8") as f:
         json.dump(texture, f, ensure_ascii=False, indent=4)
