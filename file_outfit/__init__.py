@@ -58,6 +58,21 @@ class GlacierPreferences(bpy.types.AddonPreferences):
                 layout.operator("wm.url_open", text="Download " + label, icon="URL").url = DOWNLOADS[label]
 
 
+def extractor(context, path):
+    """What gets files of the game for the entity JSON at path, as the preferences of the add-on say"""
+    from . import rpkg
+
+    addon = context.preferences.addons.get(ADDON)
+    if addon is not None:
+        runtime, cli, texture_tool = addon.preferences.paths()
+    else:
+        runtime = rpkg.find_runtime()
+        cli = rpkg.find_tool(runtime, rpkg.CLI)
+        texture_tool = rpkg.find_tool(runtime, rpkg.TEXTURE_TOOL, cli)
+    output = bpy.utils.user_resource("DATAFILES", path="io_scene_glacier", create=True)
+    return rpkg.Extractor(cli, runtime, output, path, texture_tool)
+
+
 class ImportOutfit(bpy.types.Operator, ImportHelper):
     """Import all the meshes of an outfit, from its entity JSON"""
 
@@ -94,20 +109,18 @@ class ImportOutfit(bpy.types.Operator, ImportHelper):
     )
 
     def execute(self, context):
-        from . import bl_import_outfit, bl_materials, outfit, rpkg
+        from . import bl_import_outfit, bl_materials, outfit
 
-        runtime, cli, texture_tool = context.preferences.addons[ADDON].preferences.paths()
-        output = bpy.utils.user_resource("DATAFILES", path="io_scene_glacier", create=True)
         failed, imported, count = [], [], 0
         context.window_manager.progress_begin(0, 4)
         try:
-            extractor = rpkg.Extractor(cli, runtime, output, self.filepath, texture_tool)
-            outfits = bl_import_outfit.read(extractor, self.filepath, self.character, self.variation)
+            game = extractor(context, self.filepath)
+            outfits = bl_import_outfit.read(game, self.filepath, self.character, self.variation)
             context.window_manager.progress_update(1)
             if not any(parts for _, parts, _ in outfits):
                 raise outfit.OutfitError("No meshes of an outfit were found in " + os.path.basename(self.filepath))
             ids = {part.prim for _, parts, _ in outfits for part in parts} | {rig for _, _, rig in outfits if rig}
-            files = extractor.resources(sorted(ids | {outfit.BIPED_RIG}))
+            files = game.resources(sorted(ids | {outfit.BIPED_RIG}))
             context.window_manager.progress_update(2)
             for i, (name, parts, rig) in enumerate(outfits):
                 missing, meshes = bl_import_outfit.import_outfit(
@@ -117,10 +130,10 @@ class ImportOutfit(bpy.types.Operator, ImportHelper):
                 imported += meshes
                 count += len(parts)
             context.window_manager.progress_update(3)
-            if self.textures and not os.path.isfile(texture_tool):
+            if self.textures and not os.path.isfile(game.texture_tool):
                 failed.append("the textures, as HMTextureTools.exe is not set in the preferences of the add-on")
             elif self.textures:
-                missing = bl_materials.load(extractor, imported, files)
+                missing = bl_materials.load(game, imported, files)
                 if missing:
                     failed.append("%d textures" % missing)
         except (outfit.OutfitError, OSError) as error:

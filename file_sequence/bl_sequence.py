@@ -21,6 +21,8 @@ SEQUENCE = "glacier_sequence"
 TARGET = "glacier_target"
 GROUP = "glacier_group"
 ITEMS = "glacier_items"
+PLACE = "glacier_place"  # on the action that has where an actor is while no strip moves it
+KINDS = ("PRIM", "BORG", "MRTR", "MJBA", "ATMD")
 EULER = ("m_CurveX", "m_CurveY", "m_CurveZ", "m_CurveRotX", "m_CurveRotY", "m_CurveRotZ")
 EULER_PATHS = [("location", i) for i in range(3)] + [
     ("rotation_euler", i) for i in range(3)
@@ -53,6 +55,10 @@ class Resources:
             return None
         return self.files.get(("%s.%s" % (resource, kind)).upper())
 
+    def any(self, resource):
+        """The path of a file whose kind isn't known, or None"""
+        return next((p for p in (self.find(resource, k) for k in KINDS) if p), None)
+
 
 def smatrix(value):
     """A QuickEntity SMatrix43 (rotation in degrees, position in meters) to a Matrix"""
@@ -76,6 +82,8 @@ def _place_strip(owner, action, start, length, end=None):
     begin = int(round(start))
     finish = begin + (min(length, end - start) if end is not None else length)
     for track in data.nla_tracks:
+        if any(s.action is not None and PLACE in s.action.keys() for s in track.strips):
+            continue
         if all(s.frame_end <= begin or s.frame_start >= finish for s in track.strips):
             break
     else:
@@ -90,6 +98,24 @@ def _place_strip(owner, action, start, length, end=None):
         strip.action_frame_end = strip.action_frame_start + (end - start)
     action["glacier_strip"] = [strip.frame_start, strip.frame_end]
     return strip
+
+
+def _place_actor(obj, matrix, first, last):
+    """
+    Keep obj at matrix where no strip above moves it. Blender would put it at the origin there, whatever its own
+    location is
+    """
+    obj.matrix_basis = matrix
+    action = bl_animation.new_action(obj, obj.name + " Place")
+    for path in ("location", "rotation_quaternion" if obj.rotation_mode == "QUATERNION" else "rotation_euler"):
+        obj.keyframe_insert(data_path=path, frame=first, group="Place")
+    action[PLACE] = True
+    data = obj.animation_data
+    data.action = None
+    track = data.nla_tracks.new()
+    track.name = "Place"
+    strip = track.strips.new(action.name, int(first), action)
+    strip.extrapolation = "HOLD"
 
 
 def _key_curve(obj, path, index, data, first, length, scale, group):
@@ -185,6 +211,8 @@ def list_sequences(path):
 
 
 DRESS = "Glacier Actor"
+MOVEMENTS = ("zmorphemebonesource", "zmorphemetrajectorysource", "zeulerangletrajectorysource")
+MISSING = "in the resource folder"
 
 
 def dress_actor(actor, character):
@@ -288,6 +316,8 @@ def _load_timeline(scene, state):
 def show_sequence(context, index):
     """Put a sequence of the scene in the timeline (its frame rate, length, camera cuts and
     events), and hide the objects of the others"""
+    from . import bl_npcs
+
     scene = context.scene
     if context.object is not None and context.object.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
@@ -300,6 +330,7 @@ def show_sequence(context, index):
     scene[SEQUENCE] = state.info
     for other in scene.glacier_sequences:
         _show_collection(context, other.collection, other == state)
+    bl_npcs.show_static(context, state.collection, _find_layer)
     _load_timeline(scene, state)
     scene.camera = _first_camera(scene) or scene.camera
     layer = (
@@ -315,13 +346,16 @@ def show_sequence(context, index):
 def _remove_collection(collection):
     for obj in list(collection.all_objects):
         bpy.data.objects.remove(obj)
+    for child in list(collection.children):
+        _remove_collection(child)
     bpy.data.collections.remove(collection)
 
 
-def import_sequences(context, path, sequence_ids, folder, keep_lengths=True):
+def import_sequences(context, path, sequence_ids, folder, keep_lengths=True, npcs=True, operator=None):
     """
     Imports sequences of a file (all of them if sequence_ids is None), each in a collection
-    of its own, and shows the first. Returns (names of the imported sequences, warnings).
+    of its own, and shows the first. With npcs, the people of a scene that NavKit extracted
+    become its actors, instead of armatures without a mesh. Returns (names of the imported sequences, warnings).
     """
     document = seq.load(path)
     if sequence_ids is None:
@@ -330,8 +364,11 @@ def import_sequences(context, path, sequence_ids, folder, keep_lengths=True):
             raise SequenceError("There are no sequences (ZSequenceEntity) in this file")
     if any(i not in seq.entities_of(document) for i in sequence_ids):
         raise SequenceError("Select a sequence of the file")
-    resources = Resources(folder)
+    from . import bl_npcs
+
     scene = context.scene
+    resources = bl_npcs.GameFiles(context, path, Resources(folder))
+    wardrobe = bl_npcs.Wardrobe(operator, context, resources, document, npcs)
     if context.object is not None and context.object.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
     parent = scene.collection
@@ -343,6 +380,18 @@ def import_sequences(context, path, sequence_ids, folder, keep_lengths=True):
         parent = bpy.data.collections.new(name + " Sequences")
         scene.collection.children.link(parent)
 
+    groups = [g for i in sequence_ids for g in seq.Sequence(document, i).all_groups()]
+    animations = [
+        item.resource
+        for group in groups
+        for item in group.all_items("zmorphemebonesource", "zmorphemetrajectorysource")
+    ]
+    wardrobe.prepare([g.target for g in groups if _moves(g)], animations)
+    moving = {
+        i: {bl_npcs.target_id(g.target) for g in seq.Sequence(document, i).all_groups() if _moves(g)}
+        for i in sequence_ids
+    }
+
     first, names, warnings, error = None, [], [], None
     for sequence_id in sequence_ids:
         sequence = seq.Sequence(document, sequence_id)
@@ -350,11 +399,12 @@ def import_sequences(context, path, sequence_ids, folder, keep_lengths=True):
         if _shown(scene) is not None:
             _show_collection(context, _shown(scene).collection, False)
             scene.timeline_markers.clear()
+        wardrobe.moving = moving[sequence_id]
         collection = bpy.data.collections.new(sequence.name)
         parent.children.link(collection)
         try:
             info, new_warnings = _build_sequence(
-                context, path, document, sequence, resources, collection, keep_lengths
+                context, path, document, sequence, resources, collection, keep_lengths, wardrobe
             )
         except (MjbaError, OSError, ValueError) as problem:
             # One broken sequence doesn't keep the others from being imported
@@ -399,14 +449,21 @@ def import_sequences(context, path, sequence_ids, folder, keep_lengths=True):
             _show_collection(context, _shown(scene).collection, True)
         raise SequenceError(error)
     show_sequence(context, first)
+    if resources.problem and any(w.endswith(MISSING) for w in warnings):
+        warnings.insert(0, "Files of the game could not be extracted. %s" % resources.problem)
     return names, warnings
+
+
+def _moves(group):
+    """Whether a group animates an entity's body or place, and not just a property of it"""
+    return bool(group.all_items(*MOVEMENTS))
 
 
 def _same_sequence(a, b):
     return a["id"] == b["id"] and os.path.normcase(a["path"]) == os.path.normcase(b["path"])
 
 
-def _build_sequence(context, path, document, sequence, resources, collection, keep_lengths):
+def _build_sequence(context, path, document, sequence, resources, collection, keep_lengths, wardrobe):
     """Makes the objects, strips and markers of a sequence. Returns (its description, warnings)"""
     warnings = []
     scene = context.scene
@@ -455,10 +512,14 @@ def _build_sequence(context, path, document, sequence, resources, collection, ke
         ]
         is_camera = bool(fov_tracks) or target in cut_cameras
         obj, rig = None, None
+        actor = wardrobe.get(group.target) if _moves(group) and not is_camera else None
+        character = None  # what has the meshes of the actor: an armature, or an empty
 
         def place(obj, space):
             if space != "CSPACE_OBJECT_TO_WORLD":
                 obj.parent = origin
+            if obj == character:
+                return  # it is in a collection with its meshes
             for c in obj.users_collection:
                 if c != collection:
                     c.objects.unlink(obj)
@@ -471,7 +532,7 @@ def _build_sequence(context, path, document, sequence, resources, collection, ke
             mjba_path = resources.find(item.resource, "MJBA")
             if mjba_path is None:
                 warnings.append(
-                    "%s: no %s.MJBA in the resource folder" % (group.name, item.resource)
+                    "%s: no %s.MJBA %s" % (group.name, item.resource, MISSING)
                 )
                 continue
             motion = (
@@ -501,14 +562,24 @@ def _build_sequence(context, path, document, sequence, resources, collection, ke
                 ),
                 None,
             )
-            try:
-                mrtr_path = bl_animation.find_rig(mjba_path, Mjba.load(mjba_path))
-            except MjbaError:
-                mrtr_path = ""
+            mrtr_path = resources.referenced(mjba_path, "MRTR")
+            if not mrtr_path:
+                try:
+                    mrtr_path = bl_animation.find_rig(mjba_path, Mjba.load(mjba_path))
+                except MjbaError:
+                    mrtr_path = ""
             if not mrtr_path:
                 warnings.append("%s: no MRTR for %s" % (group.name, item.resource))
                 continue
+            if obj is None and character is None and actor is not None:
+                character, actor_warnings = wardrobe.dress(actor, collection)
+                warnings += actor_warnings
+                if character is None:
+                    actor = None
+                elif item.kind == "zmorphemebonesource" and wardrobe.fits(character, mrtr_path):
+                    obj = character
             start = frame(item.start)
+            is_new = obj is None
             obj, item_warnings = bl_animation.import_animation(
                 context,
                 obj,
@@ -518,12 +589,23 @@ def _build_sequence(context, path, document, sequence, resources, collection, ke
                 root_motion=motion is not None,
                 first_frame=start,
                 scene_settings=False,
+                face_preview=obj is not None and obj == character and wardrobe.has_face(actor),
+                atmd_path=resources.referenced(mjba_path, "ATMD") or "",
                 in_sequence=True,
-                face_preview=False,
             )
             warnings += ["%s: %s" % (group.name, w) for w in item_warnings]
             obj.name = group.name
             action = obj.animation_data.action
+            if character is not None and PLACE not in obj.keys():
+                space = seq.prop((motion or item).entity, "m_eCoordinateSpace", "CSPACE_SEQUENCE_ORIGIN")
+                matrix = actor.matrix
+                if space != "CSPACE_OBJECT_TO_WORLD":
+                    matrix = smatrix(sequence.origin).inverted() @ matrix
+                obj.rotation_mode = "QUATERNION"
+                _place_actor(obj, matrix, first, scene.frame_end)
+                obj[PLACE] = True
+                if is_new:
+                    character.parent = obj
             action[ITEMS] = list(dict.fromkeys(i.id for i in (item, motion) if i))
             action["glacier_resource"] = item.resource
             end = start + item.duration * fps
@@ -551,15 +633,24 @@ def _build_sequence(context, path, document, sequence, resources, collection, ke
 
         # Curves (Euler angle trajectories)
         if euler_items and obj is None:
-            if is_camera:
+            if actor is not None and character is None:
+                character, actor_warnings = wardrobe.dress(actor, collection)
+                warnings += actor_warnings
+                obj = character
+            if obj is not None:
+                obj.name = group.name
+            elif is_camera:
                 obj = bpy.data.objects.new(group.name, bpy.data.cameras.new(group.name))
                 obj.data.clip_start, obj.data.clip_end = 0.05, 5000
                 setup_fov(obj)
             else:
                 obj = bpy.data.objects.new(group.name, None)
                 obj.empty_display_type = "ARROWS"
-            collection.objects.link(obj)
+            if obj != character:
+                collection.objects.link(obj)
             obj.rotation_mode = "XYZ"
+            if character is not None:
+                _place_actor(obj, actor.matrix, first, scene.frame_end)
         for item in euler_items:
             if rig is not None:
                 warnings.append(
@@ -940,7 +1031,8 @@ def _actor_strip(obj):
     data = obj.animation_data
     if data is None or data.action is not None and not data.use_tweak_mode:
         return None
-    strips = [s for t in data.nla_tracks if not t.mute for s in t.strips if s.action and not s.mute]
+    strips = [s for t in data.nla_tracks if not t.mute for s in t.strips
+              if s.action and not s.mute and PLACE not in s.action.keys()]
     return min(strips, key=lambda s: s.frame_start) if strips else None
 
 

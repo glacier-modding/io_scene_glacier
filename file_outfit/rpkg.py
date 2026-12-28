@@ -5,6 +5,7 @@ HMTextureTools of TonyTools. Both have downloads of their own, and version 2 of 
 
 import glob
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -15,11 +16,12 @@ from ..glacier_meta import read_references
 
 # What Simple Mod Framework 3 has for the entities of materials and aspects, which are not in QuickEntity's format
 NOT_TEMPLATES = (".material.entity.json", ".aspect.entity.json")
+ABSENT = "absent.json"  # in the folder of what is extracted: the IDs that the game doesn't have, by what was asked for
 CLI = "rpkg-cli.exe"
 TEXTURE_TOOL = "HMTextureTools.exe"
 GAMES = ("HITMAN 3", "HITMAN2", "HITMAN™", "HITMAN")
 TEXTURE_FILE = re.compile(r"([0-9A-F]{16})\.(TEXT|TEXD)", re.IGNORECASE)
-RESOURCE_FILE = re.compile(r"([0-9A-F]{16})\.(PRIM|BORG|MRTR)", re.IGNORECASE)
+RESOURCE_FILE = re.compile(r"([0-9A-F]{16})\.(PRIM|BORG|MRTR|MJBA|ATMD)", re.IGNORECASE)
 # What an entity JSON is of comes first in it: the "factory" since QuickEntity 3.2, and the "tempHash" before, when a
 # "factory" was only that of an entity in it
 TEMPLATE = re.compile(r'\s*\{\s*"(?:factory|tempHash)"\s*:\s*"([^"\\]+)"')
@@ -103,12 +105,18 @@ class Extractor:
         return self._get(ids, "-extract_entity_to_qn", self.mod_templates, r"([0-9A-F]{16})\.entity\.json")
 
     def resources(self, ids):
-        """The paths of the PRIMs, BORGs and MRTRs, by ID"""
+        """The paths of the PRIMs, BORGs, MRTRs, MJBAs and ATMDs, by ID"""
         return self._get(ids, "-extract_latest_hash", self.mod_files, RESOURCE_FILE.pattern)
 
     def behavior_trees(self, ids):
         """The paths of compiled behavior trees (AIBZ), by ID"""
         return self._get(ids, "-extract_latest_hash", {}, r"([0-9A-F]{16})\.AIBZ")
+
+    def aspects(self, ids):
+        """The IDs of the templates that aspects (ASET) are made of, by the ID of the aspect"""
+        paths = self._get(ids, "-extract_latest_hash", {}, r"([0-9A-F]{16})\.ASET")
+        # The last reference is the blueprint
+        return {i: [runtime_id(reference) for reference in read_references(path)][:-1] for i, path in paths.items()}
 
     def materials(self, ids):
         """The paths of the JSONs of materials, by ID"""
@@ -150,12 +158,38 @@ class Extractor:
     def _get(self, ids, command, mod_files, pattern):
         found = {i: mod_files[i] for i in ids if i in mod_files}
         found.update(self._extracted([i for i in ids if i not in found], pattern))
-        wanted = [i for i in ids if i not in found]
+        # Looking for what the game doesn't have takes as long as extracting, so that is remembered
+        absent = self._absent()
+        known = absent.setdefault(command + pattern, [])
+        wanted = [i for i in ids if i not in found and i not in known]
+        if not wanted:
+            return found
         # Windows limits how long a command can be
-        for start in range(0, len(wanted), 500):
-            self._run(command, wanted[start:start + 500])
-        found.update(self._extracted(wanted, pattern))
+        pending = [sorted(wanted[start:start + 500]) for start in range(0, len(wanted), 500)]
+        succeeded = True
+        while pending:
+            batch = pending.pop()
+            has_finished = self._run(command, batch)
+            found.update(self._extracted(batch, pattern))
+            missing = [i for i in batch if i not in found]
+            if not has_finished and missing:
+                # It crashes on some resources, and doesn't get to those after them
+                succeeded = False
+                if len(missing) > 1:
+                    pending.append(missing[1:])
+        if succeeded:
+            known += [i for i in wanted if i not in found]
+            with open(os.path.join(self.output, ABSENT), "w", encoding="utf-8") as file:
+                json.dump({"changed": self.changed, "absent": absent}, file)
         return found
+
+    def _absent(self):
+        try:
+            with open(os.path.join(self.output, ABSENT), encoding="utf-8") as file:
+                data = json.load(file)
+            return data["absent"] if data["changed"] == self.changed else {}
+        except (OSError, ValueError, KeyError, TypeError):
+            return {}
 
     def _extracted(self, ids, pattern):
         """Files are in folders by package, so an ID can also have an older file, of a package that had it before"""
@@ -174,24 +208,25 @@ class Extractor:
         return {resource: path for resource, (_, path) in newest.items()}
 
     def _run(self, command, ids):
+        """Returns whether rpkg-cli got to the end"""
         arguments = [self.cli, command, self.runtime, "-filter", ",".join(ids), "-output_path", self.output]
         try:
-            self._call(arguments, 600)
+            return self._call(arguments, 600) == 0
         except (OSError, subprocess.TimeoutExpired) as error:
             raise OutfitError("Could not run rpkg-cli: %s" % error) from error
 
     @staticmethod
     def _call(arguments, timeout):
-        subprocess.run(
+        return subprocess.run(
             arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        ).returncode
 
 
 def _mod_files(outfit_path):
     """
-    The entity JSONs and the PRIMs, BORGs and MRTRs of the mod that a file is in, by ID: those in Simple Mod Framework's content
-    folder that it is in, else those beside it
+    The entity JSONs, and the files that RESOURCE_FILE is for, of the mod that a file is in, by ID: those in Simple Mod
+    Framework's content folder that it is in, else those beside it
     """
     folder = os.path.dirname(os.path.abspath(outfit_path))
     content = folder

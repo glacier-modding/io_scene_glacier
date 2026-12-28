@@ -83,7 +83,8 @@ class ImportSequence(Operator, ImportHelper):
     resources: StringProperty(
         name="Resources",
         description="Folder with the extracted animations (MJBA), their rigs (MRTR) and "
-        "events (ATMD), named by hash. Searched with its subfolders",
+        "events (ATMD), named by hash. Searched with its subfolders. What isn't there is extracted from the game with "
+        "the tools of the add-on's preferences",
         subtype="DIR_PATH",
     )
     keep_lengths: BoolProperty(
@@ -92,10 +93,19 @@ class ImportSequence(Operator, ImportHelper):
         default=True,
     )
 
+    npcs: BoolProperty(
+        name="NPCs and Moving Objects",
+        description="Load the meshes of what the sequence moves, such as vehicles, and of the NPCs of a scene that "
+        "NavKit extracted: with their bones, and the animations and places that the sequence gives them. The scene's "
+        "own, which don't move, are hidden while the sequence is shown",
+        default=True,
+    )
+
     def draw(self, context):
         layout = self.layout
         layout.prop(self, "sequence")
-        layout.label(text="Resources (MJBA, MRTR):")
+        layout.prop(self, "npcs")
+        layout.label(text="Resources (MJBA, MRTR), optional:")
         layout.prop(self, "resources", text="")
         layout.prop(self, "keep_lengths")
 
@@ -109,6 +119,8 @@ class ImportSequence(Operator, ImportHelper):
                 None if self.sequence in ("", ALL) else [self.sequence],
                 bpy.path.abspath(self.resources),
                 self.keep_lengths,
+                self.npcs,
+                self,
             )
         except (bl_sequence.SequenceError, MjbaError, OSError, ValueError) as error:
             self.report({"ERROR"}, str(error))
