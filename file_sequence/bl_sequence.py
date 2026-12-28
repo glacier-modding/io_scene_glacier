@@ -209,17 +209,207 @@ def dress_actor(actor, character):
     return count
 
 
-def import_sequence(context, path, sequence_id, folder, keep_lengths=True):
-    """Returns a list of warnings"""
-    document = seq.load(path)
-    if sequence_id not in seq.entities_of(document):
-        raise SequenceError("Select a sequence of the file")
-    sequence = seq.Sequence(document, sequence_id)
-    resources = Resources(folder)
-    warnings = []
+def _find_layer(layer, collection):
+    if layer.collection == collection:
+        return layer
+    for child in layer.children:
+        found = _find_layer(child, collection)
+        if found is not None:
+            return found
+    return None
+
+
+def _is_below(parent, collection):
+    return any(c == collection or _is_below(c, collection) for c in parent.children)
+
+
+def _show_collection(context, collection, show):
+    """Shows or hides a sequence. A hidden one isn't in the view layer, so it takes no time to play"""
+    layer = _find_layer(context.view_layer.layer_collection, collection) if collection else None
+    if layer is not None and layer.exclude == show:
+        layer.exclude = not show
+
+
+def _shown(scene):
+    """The state of the sequence in the timeline, or None"""
+    index = scene.glacier_sequence_shown
+    return scene.glacier_sequences[index] if 0 <= index < len(scene.glacier_sequences) else None
+
+
+def _adopt(scene):
+    """Scenes saved when a scene had one sequence only have its description, not its state"""
+    if len(scene.glacier_sequences) or SEQUENCE not in scene.keys():
+        return
+    info = json.loads(scene[SEQUENCE])
+    state = scene.glacier_sequences.add()
+    name = info["id"]
+    try:
+        name = seq.entities_of(seq.load(info["path"]))[name].get("name", name)
+    except (OSError, ValueError, KeyError):
+        pass
+    state.name = name
+    state.info = scene[SEQUENCE]
+    state.collection = bpy.data.collections.get(name)
+    state.has_collection = state.collection is not None
+    scene.glacier_sequence_shown = scene.glacier_sequence_index = 0
+
+
+def store_shown(scene):
+    """Keep the length and the markers of the timeline with the sequence they belong to"""
+    _adopt(scene)
+    state = _shown(scene)
+    if state is None:
+        return
+    state.frame_end = scene.frame_end
+    state.markers.clear()
+    for marker in scene.timeline_markers:
+        kept = state.markers.add()
+        kept.name, kept.frame, kept.camera = marker.name, marker.frame, marker.camera
+
+
+def _first_camera(scene):
+    cuts = [m for m in scene.timeline_markers if m.camera is not None]
+    return min(cuts, key=lambda m: m.frame).camera if cuts else None
+
+
+def _load_timeline(scene, state):
+    scene.timeline_markers.clear()
+    if state is None:
+        return
+    info = json.loads(state.info)
+    scene.render.fps = max(1, round(info["fps"]))
+    scene.render.fps_base = scene.render.fps / info["fps"]
+    scene.frame_start, scene.frame_end = info["first"], state.frame_end
+    for kept in state.markers:
+        marker = scene.timeline_markers.new(kept.name, frame=kept.frame)
+        marker.camera = kept.camera
+
+
+def show_sequence(context, index):
+    """Put a sequence of the scene in the timeline (its frame rate, length, camera cuts and
+    events), and hide the objects of the others"""
     scene = context.scene
     if context.object is not None and context.object.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
+    store_shown(scene)
+    state = scene.glacier_sequences[index]
+    info = json.loads(state.info)
+    scene.glacier_sequence_shown = index
+    if scene.glacier_sequence_index != index:
+        scene.glacier_sequence_index = index
+    scene[SEQUENCE] = state.info
+    for other in scene.glacier_sequences:
+        _show_collection(context, other.collection, other == state)
+    _load_timeline(scene, state)
+    scene.camera = _first_camera(scene) or scene.camera
+    layer = (
+        _find_layer(context.view_layer.layer_collection, state.collection)
+        if state.collection
+        else None
+    )
+    if layer is not None:
+        context.view_layer.active_layer_collection = layer
+    scene.frame_set(info["first"])
+
+
+def _remove_collection(collection):
+    for obj in list(collection.all_objects):
+        bpy.data.objects.remove(obj)
+    bpy.data.collections.remove(collection)
+
+
+def import_sequences(context, path, sequence_ids, folder, keep_lengths=True):
+    """
+    Imports sequences of a file (all of them if sequence_ids is None), each in a collection
+    of its own, and shows the first. Returns (names of the imported sequences, warnings).
+    """
+    document = seq.load(path)
+    if sequence_ids is None:
+        sequence_ids = [key for key, _ in seq.Sequence.list(document)]
+        if not sequence_ids:
+            raise SequenceError("There are no sequences (ZSequenceEntity) in this file")
+    if any(i not in seq.entities_of(document) for i in sequence_ids):
+        raise SequenceError("Select a sequence of the file")
+    resources = Resources(folder)
+    scene = context.scene
+    if context.object is not None and context.object.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    parent = scene.collection
+    if len(sequence_ids) > 1:
+        name = os.path.basename(path)
+        for end in (".json", ".entity"):
+            if name.lower().endswith(end):
+                name = name[: -len(end)]
+        parent = bpy.data.collections.new(name + " Sequences")
+        scene.collection.children.link(parent)
+
+    first, names, warnings, error = None, [], [], None
+    for sequence_id in sequence_ids:
+        sequence = seq.Sequence(document, sequence_id)
+        store_shown(scene)
+        if _shown(scene) is not None:
+            _show_collection(context, _shown(scene).collection, False)
+            scene.timeline_markers.clear()
+        collection = bpy.data.collections.new(sequence.name)
+        parent.children.link(collection)
+        try:
+            info, new_warnings = _build_sequence(
+                context, path, document, sequence, resources, collection, keep_lengths
+            )
+        except (MjbaError, OSError, ValueError) as problem:
+            # One broken sequence doesn't keep the others from being imported
+            error = "%s: not imported, %s" % (sequence.name, problem)
+            warnings.append(error)
+            _remove_collection(collection)
+            _load_timeline(scene, _shown(scene))
+            continue
+        if len(sequence_ids) > 1:
+            new_warnings = ["%s: %s" % (sequence.name, w) for w in new_warnings]
+        warnings += new_warnings
+        # A sequence that is imported again takes the place of what was imported before
+        index = next(
+            (
+                i
+                for i, s in enumerate(scene.glacier_sequences)
+                if _same_sequence(json.loads(s.info), info)
+            ),
+            len(scene.glacier_sequences),
+        )
+        if index == len(scene.glacier_sequences):
+            scene.glacier_sequences.add()
+        elif scene.glacier_sequences[index].collection is not None:
+            for obj in scene.glacier_sequences[index].collection.all_objects:
+                for track in obj.animation_data.nla_tracks if obj.animation_data else ():
+                    for strip in track.strips:
+                        if strip.action is not None and "glacier_strip" in strip.action.keys():
+                            del strip.action["glacier_strip"]  # no longer exported
+        state = scene.glacier_sequences[index]
+        state.name = sequence.name
+        state.collection, state.has_collection = collection, True
+        state.info = json.dumps(info)
+        scene.glacier_sequence_shown = index
+        scene[SEQUENCE] = state.info
+        names.append(sequence.name)
+        if first is None:
+            first = index
+    if first is None:
+        if parent != scene.collection:
+            bpy.data.collections.remove(parent)
+        if _shown(scene) is not None:
+            _show_collection(context, _shown(scene).collection, True)
+        raise SequenceError(error)
+    show_sequence(context, first)
+    return names, warnings
+
+
+def _same_sequence(a, b):
+    return a["id"] == b["id"] and os.path.normcase(a["path"]) == os.path.normcase(b["path"])
+
+
+def _build_sequence(context, path, document, sequence, resources, collection, keep_lengths):
+    """Makes the objects, strips and markers of a sequence. Returns (its description, warnings)"""
+    warnings = []
+    scene = context.scene
 
     # Frame rate of the animations, 30 if there are none
     fps = 30.0
@@ -241,10 +431,9 @@ def import_sequence(context, path, sequence_id, folder, keep_lengths=True):
     def frame(seconds):
         return first + seconds * fps
 
-    collection = bpy.data.collections.new(sequence.name)
-    scene.collection.children.link(collection)
-    layer = context.view_layer.layer_collection.children[collection.name]
-    context.view_layer.active_layer_collection = layer
+    context.view_layer.active_layer_collection = _find_layer(
+        context.view_layer.layer_collection, collection
+    )
     origin = bpy.data.objects.new(sequence.name + " Origin", None)
     origin.empty_display_type = "ARROWS"
     origin.matrix_world = smatrix(sequence.origin)
@@ -478,8 +667,6 @@ def import_sequence(context, path, sequence_id, folder, keep_lengths=True):
         )
         marker.camera = camera
         cuts.append([item.id, marker.frame])
-        if camera is not None and scene.camera is None:
-            scene.camera = camera
     events = []
     for item in sequence.event_items():
         marker = scene.timeline_markers.new(
@@ -487,26 +674,16 @@ def import_sequence(context, path, sequence_id, folder, keep_lengths=True):
             frame=int(round(frame(item.start))),
         )
         events.append([item.id, marker.name, marker.frame])
-    if cuts:
-        first_cut = min(cuts, key=lambda c: c[1])
-        marker = next(
-            m for m in scene.timeline_markers if m.frame == first_cut[1] and m.camera
-        )
-        scene.camera = marker.camera
-
-    scene[SEQUENCE] = json.dumps(
-        {
-            "path": os.path.abspath(path),
-            "id": sequence_id,
-            "fps": fps,
-            "first": first,
-            "cuts": cuts,
-            "events": events,
-            "end": scene.frame_end,
-        }
-    )
-    scene.frame_set(first)
-    return warnings
+    info = {
+        "path": os.path.abspath(path),
+        "id": sequence.id,
+        "fps": fps,
+        "first": first,
+        "cuts": cuts,
+        "events": events,
+        "end": scene.frame_end,
+    }
+    return info, warnings
 
 
 def _time(frame_value, info):
@@ -514,13 +691,39 @@ def _time(frame_value, info):
 
 
 def export_sequence(context, path):
-    """Write the timing, curves and camera cuts back to the sequence file"""
+    """Write the timing, curves and camera cuts of the sequences of the file that the shown
+    sequence is from back to it. Returns the number of changes"""
     scene = context.scene
     if SEQUENCE not in scene.keys():
         raise SequenceError("Import a sequence first")
-    info = json.loads(scene[SEQUENCE])
-    document = seq.load(info["path"])
-    pretty = seq.is_pretty(info["path"])
+    store_shown(scene)
+    source = json.loads(scene[SEQUENCE])["path"]
+    document = seq.load(source)
+    pretty = seq.is_pretty(source)
+
+    strips = []
+    for obj in scene.objects:
+        if obj.animation_data is None:
+            continue
+        for track in obj.animation_data.nla_tracks:
+            for strip in track.strips:
+                if strip.action is not None and strip.action.get("glacier_strip") is not None:
+                    strips.append((obj, strip))
+    changed = 0
+    for state in scene.glacier_sequences:
+        info = json.loads(state.info)
+        if os.path.normcase(info["path"]) != os.path.normcase(source):
+            continue
+        if state.has_collection and not _is_below(scene.collection, state.collection):
+            continue  # deleted in Blender: it stays in the file as it was
+        changed += _export_sequence(document, state, info, strips)
+    seq.save(document, path, pretty)
+    return changed
+
+
+def _export_sequence(document, state, info, strips):
+    if info["id"] not in seq.entities_of(document):
+        raise SequenceError('"%s" is no longer in the file it was imported from' % state.name)
     sequence = seq.Sequence(document, info["id"])
     fps = info["fps"]
     items = {}
@@ -530,66 +733,57 @@ def export_sequence(context, path):
                 items[item.id] = (item, track)
     changed = 0
 
-    if scene.frame_end != info["end"]:
-        sequence.set_duration(_time(scene.frame_end, info))
+    if state.frame_end != info["end"]:
+        sequence.set_duration(_time(state.frame_end, info))
         changed += 1
 
-    for obj in scene.objects:
-        data = obj.animation_data
-        if data is None:
+    for obj, strip in strips:
+        action = strip.action
+        ids = [i for i in map(str, action.get(ITEMS, [])) if i in items]
+        if not ids:
             continue
-        for track in data.nla_tracks:
-            for strip in track.strips:
-                action = strip.action
-                if action is None:
-                    continue
-                ids = [str(i) for i in action.get(ITEMS, [])]
-                imported = action.get("glacier_strip")
-                if imported is None:
-                    continue
-                old_length = imported[1] - imported[0]
-                new_length = strip.frame_end - strip.frame_start
-                moved = abs(strip.frame_start - imported[0]) > 1e-4
-                resized = abs(new_length - old_length) > 1e-4
-                snapshot = _curve_snapshot(obj, action)
-                old_snapshot = json.loads(action.get("glacier_keys", "{}"))
-                # Times of the keys, 0..1 of the strip
-                first = strip.action_frame_start
-                span = strip.action_frame_end - strip.action_frame_start
+        imported = action["glacier_strip"]
+        old_length = imported[1] - imported[0]
+        new_length = strip.frame_end - strip.frame_start
+        moved = abs(strip.frame_start - imported[0]) > 1e-4
+        resized = abs(new_length - old_length) > 1e-4
+        snapshot = _curve_snapshot(obj, action)
+        old_snapshot = json.loads(action.get("glacier_keys", "{}"))
+        # Times of the keys, 0..1 of the strip
+        first = strip.action_frame_start
+        span = strip.action_frame_end - strip.action_frame_start
 
-                def edited(data_path, index):
-                    key = "%s[%d]" % (data_path, index)
-                    return resized or snapshot.get(key) != old_snapshot.get(key)
+        def edited(data_path, index):
+            key = "%s[%d]" % (data_path, index)
+            return resized or snapshot.get(key) != old_snapshot.get(key)
 
-                for item_id in ids:
-                    if item_id not in items:
+        for item_id in ids:
+            item = items[item_id][0]
+            if moved or resized:
+                item.set_time(
+                    item.start + (strip.frame_start - imported[0]) / fps,
+                    item.duration + (new_length - old_length) / fps,
+                )
+                changed += 1
+            if action.get("glacier_euler") == item_id:
+                for (data_path, index), name in zip(EULER_PATHS, EULER):
+                    if not edited(data_path, index):
                         continue
-                    item = items[item_id][0]
-                    if moved or resized:
-                        item.set_time(
-                            item.start + (strip.frame_start - imported[0]) / fps,
-                            item.duration + (new_length - old_length) / fps,
-                        )
-                        changed += 1
-                    if action.get("glacier_euler") == item_id:
-                        for (data_path, index), name in zip(EULER_PATHS, EULER):
-                            if not edited(data_path, index):
-                                continue
-                            scale = _scale(data_path)
-                            curve = _read_curve(
-                                obj, action, data_path, index, first, span, scale
-                            )
-                            seq.set_prop(item.entity, name, {"data": curve}, "ZCurve")
-                            changed += 1
-                    fov_path = '["%s"]' % FOV
-                    if action.get("glacier_fov_curve") == item_id and edited(fov_path, 0):
-                        curve = _read_curve(obj, action, fov_path, -1, first, span, 1.0)
-                        seq.set_prop(item.entity, "m_curve", {"data": curve}, "ZCurve")
-                        changed += 1
+                    scale = _scale(data_path)
+                    curve = _read_curve(
+                        obj, action, data_path, index, first, span, scale
+                    )
+                    seq.set_prop(item.entity, name, {"data": curve}, "ZCurve")
+                    changed += 1
+            fov_path = '["%s"]' % FOV
+            if action.get("glacier_fov_curve") == item_id and edited(fov_path, 0):
+                curve = _read_curve(obj, action, fov_path, -1, first, span, 1.0)
+                seq.set_prop(item.entity, "m_curve", {"data": curve}, "ZCurve")
+                changed += 1
 
     # Camera cuts
     markers = sorted(
-        [m for m in scene.timeline_markers if m.camera is not None], key=lambda m: m.frame
+        [m for m in state.markers if m.camera is not None], key=lambda m: m.frame
     )
     old = [(i, f) for i, f in info.get("cuts", [])]
     now = [(None, m.frame, m.camera) for m in markers]
@@ -613,7 +807,7 @@ def export_sequence(context, path):
                 raise SequenceError(
                     'Camera "%s" isn\'t an entity of the sequence' % marker.camera.name
                 )
-            end = markers[n + 1].frame if n + 1 < len(markers) else scene.frame_end
+            end = markers[n + 1].frame if n + 1 < len(markers) else state.frame_end
             cuts.append(
                 (
                     _time(marker.frame, info),
@@ -626,7 +820,7 @@ def export_sequence(context, path):
 
     # Events
     for item_id, name, frame_value in info.get("events", []):
-        marker = scene.timeline_markers.get(name)
+        marker = state.markers.get(name)
         if (
             marker is not None
             and marker.frame != frame_value
@@ -635,8 +829,6 @@ def export_sequence(context, path):
             item = seq.Item(item_id, sequence.entities[item_id])
             item.set_time(_time(marker.frame, info), item.duration)
             changed += 1
-
-    seq.save(document, path, pretty)
     return changed
 
 

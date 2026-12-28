@@ -2,12 +2,21 @@ import json
 import os
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty
-from bpy.types import Operator, Panel
+from bpy.props import (
+    BoolProperty,
+    CollectionProperty,
+    EnumProperty,
+    FloatProperty,
+    IntProperty,
+    PointerProperty,
+    StringProperty,
+)
+from bpy.types import Operator, Panel, PropertyGroup, UIList
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
 from ..file_mjba.format import MjbaError
 
+ALL = "ALL"
 _items_cache = {}
 
 
@@ -17,14 +26,46 @@ def _sequence_items(self, context):
     path = self.filepath
     if path not in _items_cache and os.path.isfile(path):
         _items_cache.clear()
-        _items_cache[path] = [
-            (key, name, key) for key, name in bl_sequence.list_sequences(path)
-        ]
+        found = [(key, name, key) for key, name in bl_sequence.list_sequences(path)]
+        if found:
+            found.insert(
+                0, (ALL, "All (%d)" % len(found), "Load every sequence of the file")
+            )
+        _items_cache[path] = found
     return _items_cache.get(path) or [("", "No sequences in this file", "")]
 
 
+class SequenceMarker(PropertyGroup):
+    """A timeline marker of a sequence that isn't shown"""
+
+    frame: IntProperty()
+    camera: PointerProperty(type=bpy.types.Object)
+
+
+class SequenceState(PropertyGroup):
+    """A sequence of the scene, with its timeline"""
+
+    info: StringProperty()  # JSON: where it is from, and its timing when it was imported
+    collection: PointerProperty(type=bpy.types.Collection)
+    has_collection: BoolProperty()
+    frame_end: IntProperty()
+    markers: CollectionProperty(type=SequenceMarker)
+
+
+def _index_changed(scene, context):
+    from . import bl_sequence
+
+    if scene.glacier_sequence_index != scene.glacier_sequence_shown and context.scene == scene:
+        bl_sequence.show_sequence(context, scene.glacier_sequence_index)
+
+
+class GLACIER_UL_sequences(UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_property, index=0, flt_flag=0):
+        layout.label(text=item.name, icon="SEQUENCE")
+
+
 class ImportSequence(Operator, ImportHelper):
-    """Load a sequence (ZSequenceEntity) of a QuickEntity .entity.json: its actors,
+    """Load the sequences (ZSequenceEntity) of a QuickEntity .entity.json: their actors,
     cameras and camera cuts"""
 
     bl_idname = "import_scene.glacier_sequence"
@@ -36,7 +77,8 @@ class ImportSequence(Operator, ImportHelper):
     sequence: EnumProperty(
         name="Sequence",
         items=_sequence_items,
-        description="The sequence of the file to load",
+        description="The sequences of the file to load",
+        options={"SKIP_SAVE"},
     )
     resources: StringProperty(
         name="Resources",
@@ -61,10 +103,10 @@ class ImportSequence(Operator, ImportHelper):
         from . import bl_sequence
 
         try:
-            warnings = bl_sequence.import_sequence(
+            names, warnings = bl_sequence.import_sequences(
                 context,
                 self.filepath,
-                self.sequence,
+                None if self.sequence in ("", ALL) else [self.sequence],
                 bpy.path.abspath(self.resources),
                 self.keep_lengths,
             )
@@ -73,11 +115,18 @@ class ImportSequence(Operator, ImportHelper):
             return {"CANCELLED"}
         for warning in warnings[:20]:
             self.report({"WARNING"}, warning)
+        if len(warnings) > 20:
+            print("\n".join(warnings))
+            self.report(
+                {"WARNING"},
+                "%d more warnings, listed in the system console" % (len(warnings) - 20),
+            )
+        self.report({"INFO"}, "Imported %s" % ", ".join(names))
         return {"FINISHED"}
 
 
 class ExportSequence(Operator, ExportHelper):
-    """Write the timing, curves and camera cuts of the imported sequence back to a
+    """Write the timing, curves and camera cuts of the imported sequences back to a
     .entity.json file (everything else is copied from the imported file)"""
 
     bl_idname = "export_scene.glacier_sequence"
@@ -259,6 +308,17 @@ class GLACIER_PT_sequencePanel(Panel):
         if "glacier_sequence" not in scene.keys():
             return
         info = json.loads(scene["glacier_sequence"])
+        if len(scene.glacier_sequences) > 1:
+            layout.label(text="Sequence in the timeline:")
+            layout.template_list(
+                "GLACIER_UL_sequences",
+                "",
+                scene,
+                "glacier_sequences",
+                scene,
+                "glacier_sequence_index",
+                rows=3,
+            )
         layout.label(text=os.path.basename(info["path"]), icon="FILE")
         layout.label(text="%.2f fps, %d camera cuts" % (info["fps"], len(info["cuts"])))
         layout.operator(ExportSequence.bl_idname, text="Export Sequence", icon="EXPORT")
@@ -268,6 +328,9 @@ class GLACIER_PT_sequencePanel(Panel):
 
 
 classes = [
+    SequenceMarker,
+    SequenceState,
+    GLACIER_UL_sequences,
     ImportSequence,
     ExportSequence,
     ExportNewSequence,
@@ -290,6 +353,14 @@ def menu_export(self, context):
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+    bpy.types.Scene.glacier_sequences = CollectionProperty(type=SequenceState)
+    bpy.types.Scene.glacier_sequence_index = IntProperty(
+        name="Sequence",
+        description="The sequence in the timeline. The objects of the others are hidden",
+        update=_index_changed,
+        options=set(),
+    )
+    bpy.types.Scene.glacier_sequence_shown = IntProperty(default=-1)
     bpy.types.TOPBAR_MT_file_import.append(menu_import)
     bpy.types.TOPBAR_MT_file_export.append(menu_export)
 
@@ -297,5 +368,8 @@ def register():
 def unregister():
     bpy.types.TOPBAR_MT_file_export.remove(menu_export)
     bpy.types.TOPBAR_MT_file_import.remove(menu_import)
+    del bpy.types.Scene.glacier_sequence_shown
+    del bpy.types.Scene.glacier_sequence_index
+    del bpy.types.Scene.glacier_sequences
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
