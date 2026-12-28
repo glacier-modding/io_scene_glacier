@@ -518,6 +518,7 @@ def _build_sequence(context, path, document, sequence, resources, collection, ke
                 root_motion=motion is not None,
                 first_frame=start,
                 scene_settings=False,
+                in_sequence=True,
                 face_preview=False,
             )
             warnings += ["%s: %s" % (group.name, w) for w in item_warnings]

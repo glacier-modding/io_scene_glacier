@@ -16,6 +16,7 @@ from .pose import ArmatureMap, Rig, blank_mjba, build_mjba, continuous, decode_l
 
 FOV = "glacier_fov"  # field of view of armatures without a camera
 FACE = "face_"  # prefix of the facial animation weights (custom properties)
+IN_SEQUENCE = "glacier_in_sequence"  # on an action: whether the matrix of its MJBA is in its root motion
 FACE_CHANNELS = "glacier_face_channels"
 
 
@@ -316,11 +317,12 @@ def face_channels(obj):
 
 def import_animation(
     context, obj, mjba_path, mrtr_path="", keep_lengths=True, root_motion=True,
-    first_frame=1, scene_settings=True, face_preview=True,
+    first_frame=1, scene_settings=True, face_preview=True, atmd_path="",
+    in_sequence=False,
 ):
     """
     Returns (armature, list of warnings). Without an armature (obj None), one is made
-    from the rig.
+    from the rig. in_sequence is for a take of a sequence, all of which are placed by their matrix, as cameras always are
     """
     mjba = Mjba.load(mjba_path)
     mrtr_path = mrtr_path or find_rig(mjba_path, mjba, obj.get("glacier_mrtr", "") if obj else "")
@@ -357,10 +359,10 @@ def import_animation(
             if np.abs(values - 1).max() > 1e-6:
                 set_keys(obj.pose.bones[names[bone]], "scale", frames, values, names[bone])
 
-    # Camera animations are placed in the scene by the matrix of the MJBA
+    # The takes of a sequence are placed in it by the matrix of the MJBA. That also has the up axis of vehicles
     camera_take = len(mjba.curve) > 0
     transform = getattr(mjba, "transform", None)  # Absolution animations have none
-    origin = armature_map.origin(transform) if camera_take and transform else None
+    origin = armature_map.origin(transform) if (camera_take or in_sequence) and transform else None
     if root_motion:
         # Root motion moves the armature object, meshes only follow it as children
         for mesh in context.scene.objects:
@@ -413,6 +415,7 @@ def import_animation(
     obj["glacier_mrtr"] = os.path.abspath(mrtr_path)
     obj["glacier_keep_lengths"] = keep_lengths
     obj["glacier_root_motion"] = root_motion
+    action[IN_SEQUENCE] = in_sequence
     action["glacier_mjba"] = os.path.abspath(mjba_path)
     action["glacier_first_frame"] = first_frame
     action["glacier_frames"] = mjba.frame_count
@@ -424,7 +427,7 @@ def import_animation(
             "wrong: " + ", ".join(armature_map.poor_matches)
         )
     atmd_index = getattr(mjba, "atmd_index", -1)
-    atmd_path = find_dependency(mjba_path, "ATMD") if atmd_index >= 0 else None
+    atmd_path = (atmd_path or find_dependency(mjba_path, "ATMD")) if atmd_index >= 0 else None
     if atmd_path:
         from . import bl_events
 
@@ -504,7 +507,12 @@ def export_animation(
     scales = {b: scales[:, b] for b in armature_map.bone_to_rig}
     face_data = (channels, face) if channels else None
     transform = getattr(mjba, "transform", None)
-    origin = armature_map.origin(transform) if len(mjba.curve) and transform else None
+    exported = obj.animation_data.action if obj.animation_data else None
+    if exported is None and obj.animation_data:
+        strips = [s.action for t in obj.animation_data.nla_tracks for s in t.strips if s.action]
+        exported = next((a for a in strips if a.get("glacier_mjba", "") == os.path.abspath(original_path or ".")), None)
+    in_sequence = exported is not None and exported.get(IN_SEQUENCE, False)
+    origin = armature_map.origin(transform) if (len(mjba.curve) or in_sequence) and transform else None
     build_mjba(
         mjba,
         armature_map,
