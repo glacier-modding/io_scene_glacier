@@ -6,6 +6,7 @@ import ctypes
 import platform
 import struct
 
+from . import linked
 from .. import io_binary
 
 
@@ -465,6 +466,7 @@ class Physics:
         self.primitive_spheres_count = 0
         self.shatters = []
         self.shatter_count = 0
+        self.shatter_game = "HM3"
         if not os.environ["PATH"].startswith(
                 os.path.abspath(os.path.dirname(__file__))
         ):
@@ -659,8 +661,10 @@ class Physics:
             br.close()
             return 0
         elif self.data_type == PhysicsDataType.SHATTER_LINKED:
-            self.shatter_count = br.readUInt()
             br.close()
+            with open(fp, "rb") as shatter_file:
+                self.shatters, self.shatter_game = linked.read(shatter_file.read())
+            self.shatter_count = len(self.shatters)
             return 0
         elif mesh_type == "CVX":
             if self.data_type != PhysicsDataType.CONVEX_MESH:

@@ -40,7 +40,8 @@ def find_borg(prim_path):
     uses. Without a meta file, a lone BORG is used. Returns "" when none is found.
     """
     import glob
-    import struct
+
+    from ..glacier_meta import find_reference, has_meta
 
     folder = os.path.dirname(os.path.abspath(prim_path))
     candidates = {}  # the same file can match both patterns on Windows
@@ -50,22 +51,9 @@ def find_borg(prim_path):
             candidates.update((os.path.normcase(p), p) for p in glob.glob(pattern))
     candidates = sorted(candidates.values())
 
-    meta = b""
-    for extension in (".meta", ".meta.json", ".meta.JSON"):
-        if os.path.isfile(prim_path + extension):
-            with open(prim_path + extension, "rb") as f:
-                meta += f.read().upper() if "json" in extension.lower() else f.read()
-    if not meta:
+    if not has_meta(prim_path):
         return candidates[0] if len(candidates) == 1 else ""
-    for path in candidates:
-        name = os.path.basename(path).split(".")[0].upper()
-        try:
-            packed = struct.pack("<Q", int(name, 16))
-        except (ValueError, struct.error):
-            continue
-        if len(name) == 16 and (name.encode() in meta or packed in meta):
-            return path
-    return ""
+    return find_reference(prim_path, candidates) or ""
 
 
 def resolve_borg(prim_path, rig_path):
@@ -76,6 +64,13 @@ def resolve_borg(prim_path, rig_path):
     if not os.path.isabs(rig_path):
         rig_path = os.path.join(os.path.dirname(os.path.abspath(prim_path)), rig_path)
     return rig_path if os.path.isfile(rig_path) else ""
+
+
+# The games whose PRIMs and BORGs can be imported and exported, see file_prim/format.py
+GAME_ITEMS = [
+    ("HM3", "HITMAN", "HITMAN 2016, HITMAN 2 and HITMAN 3 (World of Assassination)"),
+    ("KNT", "007 First Light", "007 First Light"),
+]
 
 
 class ImportPRIM(bpy.types.Operator, ImportHelper):
@@ -104,7 +99,7 @@ class ImportPRIM(bpy.types.Operator, ImportHelper):
     rig_filepath: StringProperty(
         name="BoneRig Path",
         description="Path to the BoneRig (BORG) file, or its name in the folder of the "
-        "prim. Leave empty to use the BORG that the prim's .meta file names, from the "
+        "prim. Leave empty to use the BORG that the prim's metadata file names, from the "
         "prim's folder or a BORG folder next to it",
     )
 
@@ -228,6 +223,8 @@ class ExportPRIM(bpy.types.Operator, ExportHelper):
             if coll_name[0] == bpy.context.collection.name:
                 items[0], items[i] = items[i], items[0]
 
+        # Blender needs the strings of dynamic enum items kept alive
+        ExportPRIM._collection_items = items
         return items
 
     export_collection: EnumProperty(
@@ -257,7 +254,7 @@ class ExportPRIM(bpy.types.Operator, ExportHelper):
 
     export_materials_textures: BoolProperty(
         name="Export Materials/Textures",
-        description="Exports materials/textures linked to a given collection and creates the files for use in SMF, including:\n  - material.json\n  - TEXTHASH~TEXDHASH.tga\n  - TEXTHASH~TEXDHASH.tga.meta",
+        description="Exports materials/textures linked to a given collection and creates the files for use in SMF, version 3, including:\n  - material.json and material.entity.json\n  - texture.png\n  - texture.json",
         default=True,
     )
 
@@ -282,6 +279,22 @@ class ExportPRIM(bpy.types.Operator, ExportHelper):
         default=False,
     )
 
+    export_vtxd: BoolProperty(
+        name="Export vertex paint (.vtxd)",
+        description='Also save the "VTXD" colour attribute of the meshes as a VertexData '
+        "beside the PRIM, the vertex paint a placed PRIM can use",
+        default=False,
+    )
+
+    game: EnumProperty(
+        name="Game",
+        description="The game to save the PRIM for. Weighted meshes of 007 First Light "
+        "have up to 3 bones per vertex out of 1024, those of HITMAN up to 6 out of 255",
+        items=[("COLLECTION", "Collection's", "The game set on the collection, the game "
+                "its PRIM was imported from")] + GAME_ITEMS,
+        default="COLLECTION",
+    )
+
     def draw(self, context):
         if ".PRIM" not in self.filepath.upper():
             return
@@ -290,12 +303,17 @@ class ExportPRIM(bpy.types.Operator, ExportHelper):
         layout.label(text="Export options:")
         row = layout.row(align=True)
         row.prop(self, "export_collection")
+        layout.prop(self, "game")
+        if self.game == "COLLECTION" and self.export_collection in bpy.data.collections:
+            game = bpy.data.collections[self.export_collection].prim_collection_properties.game
+            layout.label(text=dict((g[0], g[1]) for g in GAME_ITEMS)[game], icon="INFO")
         layout.label(text="Advanced options:")
         layout.label(text="Hitbox density value:")
         row = layout.row(align=True)
         row.prop(self, "hitbox_slider")
         row = layout.row(align=True)
         row.prop(self, "force_highres_flag")
+        layout.prop(self, "export_vtxd")
         if self.export_scene:
             row = layout.row(align=True)
             row.prop(self, "export_all_collections")
@@ -319,6 +337,13 @@ class ExportPRIM(bpy.types.Operator, ExportHelper):
 
 
 class PrimCollectionProperties(PropertyGroup):
+    game: EnumProperty(
+        name="Game",
+        description="The game the collection's PRIM is for, set on import",
+        items=GAME_ITEMS,
+        default="HM3",
+    )
+
     bone_rig_resource_index: IntProperty(
         name="Bone Rig Resource Index",
         description="",
@@ -488,6 +513,7 @@ class GLACIER_PT_PrimCollectionPropertiesPanel(bpy.types.Panel):
         coll = context.collection
         layout = self.layout
 
+        layout.row(align=True).prop(coll.prim_collection_properties, "game")
         layout.row(align=True).prop(
             coll.prim_collection_properties, "bone_rig_resource_index"
         )

@@ -176,9 +176,51 @@ class ExportALOC(bpy.types.Operator, ExportHelper):
         keywords = self.as_keywords(
             ignore=("check_existing", "filter_glob", "export_collection")
         )
-        return bl_export_aloc.save_aloc(
-            collection, **keywords
-        )
+        try:
+            return bl_export_aloc.save_aloc(
+                collection, **keywords
+            )
+        except ValueError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+
+class ExportLinkedCollision(Operator, ExportHelper):
+    """Export the collision of a linked mesh that breaks into pieces: a convex hull of every
+    piece (the vertices of each bone of the active armature), and a box around every piece
+    for the intact object"""
+
+    bl_idname = "export_scene.glacier_linked_collision"
+    bl_label = "Export Linked Collision"
+    filename_ext = ".ALOC"
+    filter_glob: StringProperty(default="*.aloc", options={"HIDDEN"})
+
+    intact_bone: IntProperty(
+        name="Intact Bone",
+        description="Index (in the BORG) of the bone that holds the whole object while it is "
+        "intact, like main_root. Its own vertices get no hull",
+        default=1,
+        min=0,
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return context.object is not None and context.object.type == "ARMATURE"
+
+    def execute(self, context):
+        from . import bl_linked
+
+        try:
+            count, warnings = bl_linked.export_linked_collision(
+                context.object, self.filepath, context.scene.objects, self.intact_bone
+            )
+        except (ValueError, OSError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        for warning in warnings:
+            self.report({"WARNING"}, warning)
+        self.report({"INFO"}, "Saved the collision of %d pieces" % count)
+        return {"FINISHED"}
+
 
 # ------------------------------------------------------------------------
 #    Registration
@@ -188,7 +230,8 @@ class ExportALOC(bpy.types.Operator, ExportHelper):
 classes = [
     AlocProperties,
     ImportALOC,
-    ExportALOC
+    ExportALOC,
+    ExportLinkedCollision,
 ]
 
 
@@ -217,6 +260,9 @@ def menu_func_import_aloc(self, context):
 def menu_func_export_aloc(self, context):
     self.layout.operator(
         ExportALOC.bl_idname, text="Glacier Collision Mesh (.aloc)"
+    )
+    self.layout.operator(
+        ExportLinkedCollision.bl_idname, text="Glacier Linked Collision (.aloc)"
     )
 
 

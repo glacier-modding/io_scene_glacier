@@ -15,6 +15,8 @@ from .. import io_binary
 from .. import BlenderUI
 from ..file_aloc import format as aloc_format
 from ..file_mat import materials as mat_materials
+from ..file_mat import smf as mat_smf
+from ..glacier_meta import keep_metadata, write_metadata
 from . import cloth
 from .bl_import_prim import IMPORTED_VERTEX_INDEX, IMPORTED_POSITION, IMPORTED_FRAME, IMPORTED_VERTEX_CHECK, vertex_check
 
@@ -23,33 +25,73 @@ HEADER_FLAG_HAS_FRAMES = 0x2
 HEADER_FLAG_HIGH_RESOLUTION = 0x200
 # has bones, has frames, weighted, use bounds: as in the game's weighted prims
 HEADER_FLAGS_WEIGHTED = 0x10B
+# has bones, has frames, linked
+HEADER_FLAGS_LINKED = 0x7
+# The bone each vertex of a linked mesh follows, kept on import for meshes imported without a rig
+LINKED_BONE = "glacier_linked_bone"
 FRAME_TURN_EPSILON = 1e-6
+# Set on the empties that place the parts of an imported outfit, such as a watch on a wrist
+PART_ORIGIN = "glacier_part_origin"
+# What calculating where such an empty is can be off by when it was not moved
+ORIGIN_EPSILON = 1e-5
+
+
+def get_mesh_matrix(blender_obj):
+    """
+    The transform that goes into the vertices of an object: where it is in the world, or, for a part of an imported
+    outfit, from the origin of the part, as the outfit is what places it. The game doesn't move parts that bend with an
+    armature, so where the origin of those was moved to goes into the vertices too
+    """
+    origin = blender_obj.parent
+    while origin is not None and not origin.get(PART_ORIGIN):
+        origin = origin.parent
+    if origin is None:
+        return blender_obj.matrix_world.copy()
+    armature = next((m.object for m in blender_obj.modifiers if m.type == "ARMATURE" and m.object), None)
+    matrix = mu.Matrix()
+    while blender_obj != origin:
+        # matrix_local is calculated from the world, so where the outfit is would change it by a rounding error
+        matrix = blender_obj.matrix_parent_inverse @ blender_obj.matrix_basis @ matrix
+        blender_obj = blender_obj.parent
+    if armature is None:
+        return matrix
+    # The outfits of a kit are beside each other, so this is from the armature
+    moved = armature.matrix_world.inverted_safe() @ origin.matrix_world
+    if all(abs(moved[i][j] - (i == j)) < ORIGIN_EPSILON for i in range(4) for j in range(4)):
+        return matrix
+    return moved @ matrix
 
 
 def save_prim(
     selected_collection,
     filepath: str,
-    hitbox_slider: int,
+    hitbox_slider=(32,),
     force_highres_flag: bool = False,
     export_scene: bool = False,
     export_all_collections: bool = False,
     collection_folders: bool = False,
     export_materials_textures: bool = False,
     export_geomentity: bool = False,
+    game: str = "COLLECTION",
+    export_vtxd: bool = False,
+    vtxd_filepath: str = "",
 ):
     """
-    Export the selected collection to a prim
-    Writes to the given path.
+    Export the selected collection to a prim, for @p game (HM3 or KNT, see format.GAMES),
+    or the game set on the collection
+    Writes to the given path, and the "VTXD" colour attribute of the meshes as a VertexData
+    beside it when @p export_vtxd, or to @p vtxd_filepath.
     Returns "FINISHED" when successful
     """
     export_file = os.fsencode(filepath)
     export_dir_original = export_file[: export_file.rfind(os.sep.encode())]
-    bpy.context.scene.render.image_settings.file_format = "TARGA"
     collections = []
     material_jsons = mat_materials.Materials()
     hash_list_entries = {}
 
-    if export_all_collections:
+    # "Export All Collections" is a scene export option, the plain PRIM export
+    # hides it and writes only the chosen collection to the chosen file
+    if export_scene and export_all_collections:
         for collection in bpy.data.scenes[0].collection.children:
             collections.append(collection)
     else:
@@ -57,6 +99,8 @@ def save_prim(
 
     for collection in collections:
         prim = format.RenderPrimitive()
+        prim_game = collection.prim_collection_properties.game if game == "COLLECTION" else game
+        prim.header.game = prim_game
         prim.header.bone_rig_resource_index = (
             collection.prim_collection_properties.bone_rig_resource_index
         )
@@ -72,10 +116,21 @@ def save_prim(
                 export_dir += os.sep.encode() + collection_name.encode()
                 if not os.path.exists(export_dir):
                     os.system('mkdir "' + export_dir.decode() + '"')
-        mesh_obs = [o for o in collection.all_objects if o.type == "MESH"]
+        # meshes without faces have nothing to draw and no UVs for tangents
+        mesh_obs = [
+            o
+            for o in collection.all_objects
+            if o.type == "MESH" and len(o.data.polygons)
+        ]
 
         bone_lookup = None
-        if is_weighted(collection, mesh_obs):
+        linked = is_linked(collection, mesh_obs)
+        if linked:
+            # the bone of each vertex, from its vertex groups, or the one it was imported with
+            bone_lookup = get_bone_lookup(mesh_obs)
+            if prim.header.bone_rig_resource_index < 0:
+                prim.header.bone_rig_resource_index = 0
+        elif is_weighted(collection, mesh_obs):
             bone_lookup = get_bone_lookup(mesh_obs)
             if bone_lookup is None:
                 BlenderUI.MessageBox(
@@ -97,11 +152,15 @@ def save_prim(
                 and not ob.name.startswith("ConvexMeshCollider")
                 and not ob.name.startswith("TriangleMeshCollider")
             ):
-                if bone_lookup is None:
+                if linked:
+                    prim_obj = format.PrimMesh()
+                    prim_obj.prim_object.sub_type = format.PrimObjectSubtype.Linked
+                elif bone_lookup is None:
                     prim_obj = format.PrimMesh()
                 else:
                     prim_obj = format.PrimMeshWeighted()
                     prim_obj.prim_object.sub_type = format.PrimObjectSubtype.Weighted
+                prim_obj.game = prim_game
                 mesh_backup = ob.data.copy()
                 triangulate_object(ob)
 
@@ -135,14 +194,23 @@ def save_prim(
                     hash_list_entries,
                     export_scene,
                     bone_lookup,
+                    prim_game,
+                    linked,
                 )
                 if material_id != -1:
                     prim_obj.prim_object.material_id = material_id
 
                 if prim_obj.sub_mesh is None:
                     return {"CANCELLED"}
-                if bone_lookup is not None:
-                    prim_obj.build_bone_tables()
+                if bone_lookup is not None and not linked:
+                    try:
+                        prim_obj.build_bone_tables()
+                    except ValueError as error:
+                        BlenderUI.MessageBox(
+                            '"%s": %s' % (ob.name, error), "Exporting error", "ERROR"
+                        )
+                        ob.data = mesh_backup
+                        return {"CANCELLED"}
                 # Set subMesh properties
                 if len(prim_obj.sub_mesh.vertexBuffer.vertices) > 100000:
                     prim_obj.prim_object.properties.setHighResolution()
@@ -191,7 +259,9 @@ def save_prim(
         save_cloth(cloth_meshes)
 
         flags = header_property_flags(collection, prim.header.object_table)
-        if bone_lookup is not None:
+        if linked:
+            flags = (flags & ~HEADER_FLAGS_WEIGHTED) | HEADER_FLAGS_LINKED
+        elif bone_lookup is not None:
             flags |= HEADER_FLAGS_WEIGHTED
         prim.header.property_flags = format.PrimObjectHeaderPropertyFlags(flags)
 
@@ -246,11 +316,39 @@ def save_prim(
         if os.path.exists(prim_export_path):
             os.remove(prim_export_path)
         bre = io_binary.BinaryReader(open(prim_export_path, "wb"))
-        prim.write(bre)
+        try:
+            prim.write(bre)
+        except ValueError as error:
+            bre.close()
+            os.remove(prim_export_path)
+            BlenderUI.MessageBox(
+                '"%s": %s' % (collection.name, error), "Exporting error", "ERROR"
+            )
+            return {"CANCELLED"}
         bre.close()
 
+        if export_vtxd or vtxd_filepath:
+            from ..file_vtxd import bl_vtxd
+
+            path = vtxd_filepath or os.path.splitext(os.fsdecode(prim_export_path))[0] + ".VTXD"
+            bl_vtxd.write_vtxd(
+                path,
+                [
+                    getattr(o.sub_mesh, "vtxd_colors", None) or len(o.sub_mesh.vertexBuffer.vertices)
+                    for o in prim.header.object_table
+                ],
+            )
+
+        if not export_scene:
+            same_game = collection.get("glacier_prim_game") == prim_game
+            keep_metadata(
+                os.fsdecode(prim_export_path),
+                "PRIM",
+                collection.get("glacier_prim", "") if same_game else "",
+            )
+
         if export_scene:
-            write_prim_meta(prim_export_path + b".meta.json", materials)
+            write_prim_meta(os.fsdecode(prim_export_path), materials)
 
             write_aloc = False
             # Only export to ALOC if data and collision types are both not set to NONE
@@ -362,11 +460,14 @@ def save_prim_sub_mesh(
     hash_list_entries,
     export_scene,
     bone_lookup=None,
+    game="HM3",
+    linked=False,
 ):
     """
     Export a blender mesh to a PrimSubMesh
     Returns a PrimSubMesh
     bone_lookup maps vertex group names to BORG bone indices, for weighted meshes
+    game is the game the PRIM is for, which limits the bones of a vertex
     """
     # The armature only poses the mesh, the prim stores it unposed
     armature_modifiers = [
@@ -400,6 +501,13 @@ def save_prim_sub_mesh(
             for v in mesh.vertices
         ]
 
+    # The object's transform goes into the vertices, and tangents and normals are calculated from those
+    matrix = get_mesh_matrix(blender_obj)
+    imported_frames = get_imported_frames(mesh, matrix)
+    locs = get_positions(mesh, matrix)
+    if not is_identity(matrix):
+        mesh.update()
+
     if blender_obj.data.uv_layers:
         uvmap = blender_obj.data.uv_layers.active.name
         mesh.calc_tangents(uvmap=uvmap)
@@ -408,10 +516,6 @@ def save_prim_sub_mesh(
             '"%s" is missing a UV map' % mesh.name, "Exporting error", "ERROR"
         )
         return None
-
-    imported_frames = get_imported_frames(mesh)
-
-    locs = get_positions(mesh, blender_obj.matrix_world.copy())
 
     dot_fields = [("vertex_index", np.uint32)]
     dot_fields += [("nx", np.float32), ("ny", np.float32), ("nz", np.float32)]
@@ -528,7 +632,8 @@ def save_prim_sub_mesh(
     positions[:, 2] = locs[blender_idxs, 2]
     positions[:, 3] = locs[blender_idxs, 3]
 
-    prim_mesh.imported_keys = get_imported_keys(mesh, blender_idxs, positions)
+    prim_mesh.imported_keys = get_imported_keys(mesh, blender_idxs, positions, matrix)
+    prim_mesh.object_matrix = np.array(matrix)
 
     normals = np.empty((len(prim_dots), 4), dtype=np.float32)
     normals[:, 0] = prim_dots["nx"]
@@ -559,22 +664,32 @@ def save_prim_sub_mesh(
     colors[:, 2] = prim_dots["colorB"]
     colors[:, 3] = prim_dots["colorA"]
 
+    from ..file_vtxd import bl_vtxd
+
+    prim_mesh.vtxd_colors = bl_vtxd.vertex_colors(mesh, blender_idxs)
+
+    linked_bones = None
+    if linked:
+        linked_bones = get_linked_bones(mesh, vertex_influences)[blender_idxs]
+
     for i, vertex in enumerate(prim_mesh.vertexBuffer.vertices):
         vertex = format.Vertex()
         vertex.position = positions[i]
+        if linked_bones is not None:
+            vertex.position = [float(c) for c in positions[i][:3]] + [float(linked_bones[i])]
         vertex.normal = normals[i]
         vertex.tangent = tangents[i]
         vertex.bitangent = bitangents[i]
         if len(mesh.uv_layers):
             vertex.uv = [uvs[tex_coord_i, i] for tex_coord_i in range(len(mesh.uv_layers))]
         vertex.color = np.round(colors[i] * 255).astype("uint8").tolist()
-        if vertex_influences is not None:
+        if vertex_influences is not None and not linked:
             format.PrimMeshWeighted.pack_weights(
-                vertex, vertex_influences[blender_idxs[i]]
+                vertex, vertex_influences[blender_idxs[i]], format.max_influences(game)
             )
         prim_mesh.vertexBuffer.vertices[i] = vertex
 
-    if vertex_influences is not None:
+    if vertex_influences is not None and not linked:
         unweighted = sum(1 for influences in vertex_influences if not influences)
         if unweighted:
             print(
@@ -680,7 +795,7 @@ def save_prim_sub_mesh(
                                                     ioi_hash_text
                                                     + "~"
                                                     + ioi_hash_texd
-                                                    + ".texture.tga"
+                                                    + ".texture.png"
                                                 )
                                                 image_texture = bpy.data.images[
                                                     l.from_node.image.name
@@ -691,16 +806,13 @@ def save_prim_sub_mesh(
                                                         + os.sep.encode()
                                                         + texture_filename.encode()
                                                     )
-                                                    image_texture.save_render(
-                                                        texture_output_path
-                                                    )
-                                                    text_texd_scale = int(
-                                                        image_texture.size[0]
-                                                    ) * int(image_texture.size[1])
-                                                    write_texture_meta(
-                                                        texture_output_path + b".meta",
-                                                        text_texd_scale,
-                                                        b"\x49",
+                                                    save_texture(
+                                                        image_texture,
+                                                        texture_output_path,
+                                                        ioi_path_text,
+                                                        ioi_path_texd,
+                                                        "Colour",
+                                                        "BC1",
                                                     )
                                     if "Normal" in n.inputs:
                                         for l in n.inputs["Normal"].links:
@@ -771,7 +883,7 @@ def save_prim_sub_mesh(
                                                                 ioi_hash_text
                                                                 + "~"
                                                                 + ioi_hash_texd
-                                                                + ".texture.tga"
+                                                                + ".texture.png"
                                                             )
                                                             image_texture = bpy.data.images[
                                                                 ln.from_node.image.name
@@ -782,23 +894,13 @@ def save_prim_sub_mesh(
                                                                     + os.sep.encode()
                                                                     + texture_filename.encode()
                                                                 )
-                                                                image_texture.save_render(
-                                                                    texture_output_path
-                                                                )
-                                                                text_texd_scale = int(
-                                                                    image_texture.size[
-                                                                        0
-                                                                    ]
-                                                                ) * int(
-                                                                    image_texture.size[
-                                                                        1
-                                                                    ]
-                                                                )
-                                                                write_texture_meta(
-                                                                    texture_output_path
-                                                                    + b".meta",
-                                                                    text_texd_scale,
-                                                                    b"\x55",
+                                                                save_texture(
+                                                                    image_texture,
+                                                                    texture_output_path,
+                                                                    ioi_path_text,
+                                                                    ioi_path_texd,
+                                                                    "Normal",
+                                                                    "BC5",
                                                                 )
                                     # specular_node = None
                                     if bpy.app.version >= (4, 0, 0):
@@ -857,7 +959,7 @@ def save_prim_sub_mesh(
                                                     ioi_hash_text
                                                     + "~"
                                                     + ioi_hash_texd
-                                                    + ".texture.tga"
+                                                    + ".texture.png"
                                                 )
                                                 image_texture = bpy.data.images[
                                                     l.from_node.image.name
@@ -870,16 +972,13 @@ def save_prim_sub_mesh(
                                                         + os.sep.encode()
                                                         + texture_filename.encode()
                                                     )
-                                                    image_texture.save_render(
-                                                        texture_output_path
-                                                    )
-                                                    text_texd_scale = int(
-                                                        image_texture.size[0]
-                                                    ) * int(image_texture.size[1])
-                                                    write_texture_meta(
-                                                        texture_output_path + b".meta",
-                                                        text_texd_scale,
-                                                        b"\x5A",
+                                                    save_texture(
+                                                        image_texture,
+                                                        texture_output_path,
+                                                        ioi_path_text,
+                                                        ioi_path_texd,
+                                                        "Colour",
+                                                        "BC7",
                                                     )
                                     first_material_found = True
                                     ioi_path = (
@@ -984,16 +1083,19 @@ def header_property_flags(collection, prim_meshes):
     return flags
 
 
-def get_imported_keys(mesh, blender_idxs, positions):
+def get_imported_keys(mesh, blender_idxs, positions, matrix):
     """
-    The imported PRIM vertex (1-based) of every exported vertex, and whether it moved since import.
-    None when the mesh was not imported
+    The imported PRIM vertex (1-based) of every exported vertex, and whether it moved since import,
+    other than with its whole object. None when the mesh was not imported
     """
     names = (IMPORTED_VERTEX_INDEX, IMPORTED_POSITION)
     if any(name not in mesh.attributes or mesh.attributes[name].domain != "POINT" for name in names):
         return None
     keys = read_imported_indices(mesh)[blender_idxs]
     imported = read_vertex_attribute(mesh, IMPORTED_POSITION, "vector", 3, np.float32)[blender_idxs]
+    if not is_identity(matrix):
+        to_world = np.array(matrix)
+        imported = imported @ to_world[:3, :3].T + to_world[:3, 3]
     moved = np.abs(imported - positions[:, :3]).max(axis=1) > 1e-5
     return keys, moved
 
@@ -1013,8 +1115,15 @@ def read_vertex_attribute(mesh, name, field, width, dtype):
     return values.reshape(len(mesh.vertices), width) if width > 1 else values
 
 
-def get_imported_frames(mesh):
-    """Imported (has_frame, normals, tangents, bitangents) per vertex, rotated where the surface turned"""
+def is_identity(matrix):
+    return np.abs(np.array(matrix) - np.eye(4)).max() < 1e-6
+
+
+def get_imported_frames(mesh, matrix):
+    """
+    Imported (has_frame, normals, tangents, bitangents) per vertex, rotated where the surface turned and
+    by the object's transform. The mesh is still without that transform
+    """
     names = (IMPORTED_VERTEX_INDEX, IMPORTED_POSITION) + IMPORTED_FRAME
     if any(name not in mesh.attributes or mesh.attributes[name].domain != "POINT" for name in names):
         return None
@@ -1045,6 +1154,15 @@ def get_imported_frames(mesh):
         for frame in frames:
             frame[turned] = np.clip(np.einsum("nij,nj->ni", rotations, frame[turned]), -1, 1)
 
+    if not is_identity(matrix):
+        linear = np.array(matrix)[:3, :3]
+        # normals stay perpendicular to the surface under uneven scale, tangents stay along it
+        across = np.linalg.inv(linear).T if abs(np.linalg.det(linear)) > 1e-12 else linear
+        for i, turn in enumerate((across, linear, linear)):
+            frame = frames[i] @ turn.T
+            length = np.linalg.norm(frame, axis=1, keepdims=True)
+            frames[i] = frame / np.where(length > 0, length, 1)
+
     return (has_frame, *frames)
 
 
@@ -1067,6 +1185,28 @@ def rotations_between(a, b):
     k[:, 1, 0], k[:, 2, 0], k[:, 2, 1] = v[:, 2], -v[:, 1], v[:, 0]
     scale = (1 / (1 + np.clip(c, -0.999999, None)))[:, None, None]
     return np.eye(3)[None] + k + k @ k * scale
+
+
+def is_linked(collection, objects):
+    """A collection exports as a linked prim, whose parts each follow a bone, if it was imported as one"""
+    if collection.prim_collection_properties.is_linked:
+        return True
+    return any(ob.data.prim_properties.prim_subtype == "Linked" for ob in objects)
+
+
+def get_linked_bones(mesh, vertex_influences):
+    """
+    The bone of each vertex of a linked mesh: its strongest vertex group's, else the one it was
+    imported with, else the root
+    """
+    bones = np.zeros(len(mesh.vertices), dtype=np.int32)
+    if LINKED_BONE in mesh.attributes and mesh.attributes[LINKED_BONE].domain == "POINT":
+        bones = read_vertex_attribute(mesh, LINKED_BONE, "value", 1, np.int32).copy()
+    if vertex_influences is not None:
+        for i, influences in enumerate(vertex_influences):
+            if influences:
+                bones[i] = max(influences, key=lambda x: x[1])[0]
+    return bones
 
 
 def is_weighted(collection, objects):
@@ -1431,6 +1571,9 @@ def save_follower(prim_obj, source, followed, cages):
     if keys is None:
         keys = (np.zeros(len(vertices), dtype=np.int32), np.ones(len(vertices), dtype=bool))
     keys, moved = keys
+    # a mesh that was moved as an object still fits its cages only if they moved with it
+    if any(np.abs(cage.prim_obj.sub_mesh.object_matrix - sub_mesh.object_matrix).max() > 1e-5 for cage in followed):
+        moved = np.ones_like(moved)
 
     extras = default_cloth_extras(points, keys, imported)
     records = [None] * len(vertices)
@@ -1557,7 +1700,7 @@ def get_vertices_and_indices(blender_obj):
         mesh_owner = blender_obj.evaluated_get(depsgraph)
         mesh = mesh_owner.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
 
-    locs = get_positions(mesh, blender_obj.matrix_world.copy())
+    locs = get_positions(mesh, get_mesh_matrix(blender_obj))
 
     dot_fields = [("vertex_index", np.uint32)]
 
@@ -1588,24 +1731,29 @@ def get_vertices_and_indices(blender_obj):
     return vertices, indices
 
 
-def write_texture_meta(output_path, texture_size, format):
-    meta_data = b"\x00\x00\x00\x00\x48\x00\x00\x00"
-    meta_data += format
-    meta_data += b"\x00\x01"
-    scaling = b"\x00\x00\x00\x00\x00"
-    if texture_size == 32768 or texture_size == 65536:
-        scaling = b"\x01\x01\x00\x00\x00"
-    elif texture_size == 131072 or texture_size == 262144:
-        scaling = b"\x02\x02\x00\x00\x00"
-    elif texture_size == 524288 or texture_size == 1048576:
-        scaling = b"\x03\x03\x00\x00\x00"
-    elif texture_size == 2097152 or texture_size == 4194304:
-        scaling = b"\x04\x04\x00\x00\x00"
-    elif texture_size == 8388608 or texture_size == 16777216:
-        scaling = b"\x05\x05\x00\x00\x00"
-    meta_data += scaling
-    with open(output_path, "wb") as f:
-        f.write(meta_data)
+def save_texture(image, output_path, text, texd, kind, render_format):
+    """Saves an image as a PNG, with the texture.json that Simple Mod Framework makes a texture of it by"""
+    pixels = np.empty(len(image.pixels), dtype=np.float32)
+    image.pixels.foreach_get(pixels)
+    if image.is_float and not image.colorspace_settings.is_data:
+        # The colors of float images are linear, those of a PNG sRGB
+        colors = np.clip(pixels.reshape(-1, 4)[:, :3], 0.0, 1.0)
+        pixels.reshape(-1, 4)[:, :3] = np.where(
+            colors <= 0.0031308, colors * 12.92, 1.055 * colors ** (1 / 2.4) - 0.055
+        )
+    # Not save_render of the image, which changes the colors by the view transform of the scene
+    png = bpy.data.images.new(image.name, image.size[0], image.size[1], alpha=True)
+    try:
+        png.alpha_mode = "CHANNEL_PACKED"
+        png.pixels.foreach_set(pixels)
+        png.filepath_raw = os.fsdecode(output_path)
+        png.file_format = "PNG"
+        png.save()
+    finally:
+        bpy.data.images.remove(png)
+    texture = {"text": text, "texd": texd, "type": kind, "format": render_format}
+    with open(os.path.splitext(os.fsdecode(output_path))[0] + ".json", "w", encoding="utf-8") as f:
+        json.dump(texture, f, ensure_ascii=False, indent=4)
 
 
 def write_material_json(output_path, material, material_jsons):
@@ -1707,8 +1855,12 @@ def write_material_json(output_path, material, material_jsons):
                         material["colors"][color_key].value.b,
                     ]
 
+            output_path = os.fsdecode(output_path)
             with open(output_path, "w", encoding="utf-8") as f:
-                json.dump(material_json, f, ensure_ascii=False, indent=4)
+                json.dump(mat_smf.material_instance(material_json), f, ensure_ascii=False, indent=4)
+            entity_path = output_path[: -len(".material.json")] + ".material.entity.json"
+            with open(entity_path, "w", encoding="utf-8") as f:
+                json.dump(mat_smf.material_entity(material_json), f, ensure_ascii=False, indent=4)
 
 
 def get_ioi_path_and_hash(ioi_path):
@@ -1721,10 +1873,10 @@ def write_geomentity(
     collection, geom_export_path, geom_ioi_hash, prim_ioi_path, aloc_ioi_path
 ):
     geomentity_json = {
-        "tempHash": geom_ioi_hash,
-        "tbluHash": "EDIT!!!",
+        "factory": geom_ioi_hash,
+        "blueprint": "EDIT!!!",
         "rootEntity": "2ed3aa8cc1e0b74f",
-        "entities": {
+        "subEntities": {
             "2ed3aa8cc1e0b74f": {
                 "parent": None,
                 "name": "GeomEntity01",
@@ -1740,7 +1892,7 @@ def write_geomentity(
                     },
                     "m_ResourceID": {
                         "type": "ZRuntimeResourceID",
-                        "value": {"resource": prim_ioi_path, "flag": "5F"},
+                        "value": {"id": prim_ioi_path, "type": "normal"},
                     },
                 },
             }
@@ -1751,39 +1903,39 @@ def write_geomentity(
         "pinConnectionOverrideDeletes": [],
         "externalScenes": [],
         "subType": "template",
-        "quickEntityVersion": 3.1,
-        "extraFactoryDependencies": [],
-        "extraBlueprintDependencies": [],
+        "quickEntityVersion": 3.2,
+        "extraFactoryReferences": [],
+        "extraBlueprintReferences": [],
         "comments": [],
     }
     if aloc_ioi_path != "":
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_CollisionResourceID"
         ] = {
             "type": "ZRuntimeResourceID",
-            "value": {"resource": aloc_ioi_path, "flag": "5F"},
+            "value": {"id": aloc_ioi_path, "type": "normal"},
         }
     if int(collection.prim_collection_properties.physics_collision_type) == int(
         aloc_format.PhysicsCollisionType.NONE
     ):
-        geomentity_json["tbluHash"] = "008130A85A690BE8"
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"][
+        geomentity_json["blueprint"] = "008130A85A690BE8"
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"][
             "factory"
         ] = "[modules:/zgeomentity.class].pc_entitytype"
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"][
             "blueprint"
         ] = "[modules:/zgeomentity.class].pc_entityblueprint"
     elif int(collection.prim_collection_properties.physics_collision_type) == int(
         aloc_format.PhysicsCollisionType.STATIC
     ):
-        geomentity_json["tbluHash"] = "002E141E1B1C6EFE"
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"][
+        geomentity_json["blueprint"] = "002E141E1B1C6EFE"
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"][
             "factory"
         ] = "[assembly:/templates/aspectdummy.aspect]([modules:/zgeomentity.class].entitytype,[modules:/zstaticphysicsaspect.class].entitytype,[modules:/zcollisionresourceshapeaspect.class].entitytype).pc_entitytype"
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"][
             "blueprint"
         ] = "[assembly:/templates/aspectdummy.aspect]([modules:/zgeomentity.class].entitytype,[modules:/zstaticphysicsaspect.class].entitytype,[modules:/zcollisionresourceshapeaspect.class].entitytype).pc_entityblueprint"
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_bRemovePhysics"
         ] = {
             "type": "bool",
@@ -1792,90 +1944,90 @@ def write_geomentity(
     elif int(collection.prim_collection_properties.physics_collision_type) == int(
         aloc_format.PhysicsCollisionType.RIGIDBODY
     ):
-        geomentity_json["tbluHash"] = "00C7E348A80A6E6E"
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"][
+        geomentity_json["blueprint"] = "00C7E348A80A6E6E"
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"][
             "factory"
         ] = "[assembly:/templates/aspectdummy.aspect]([modules:/zgeomentity.class].entitytype,[modules:/zdynamicphysicsaspect.class].entitytype,[modules:/zcollisionresourceshapeaspect.class].entitytype).pc_entitytype"
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"][
             "blueprint"
         ] = "[assembly:/templates/aspectdummy.aspect]([modules:/zgeomentity.class].entitytype,[modules:/zdynamicphysicsaspect.class].entitytype,[modules:/zcollisionresourceshapeaspect.class].entitytype).pc_entityblueprint"
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_bRemovePhysics"
         ] = {
             "type": "bool",
             "value": collection.prim_collection_properties.m_bRemovePhysics,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_bKinematic"
         ] = {
             "type": "bool",
             "value": collection.prim_collection_properties.m_bKinematic,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_bStartSleeping"
         ] = {
             "type": "bool",
             "value": collection.prim_collection_properties.m_bStartSleeping,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_bIgnoreCharacters"
         ] = {
             "type": "bool",
             "value": collection.prim_collection_properties.m_bIgnoreCharacters,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_bEnableCollision"
         ] = {
             "type": "bool",
             "value": collection.prim_collection_properties.m_bEnableCollision,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_bAllowKinematicKinematicContactNotification"
         ] = {
             "type": "bool",
             "value": collection.prim_collection_properties.m_bAllowKinematicKinematicContactNotification,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"]["m_fMass"] = {
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"]["m_fMass"] = {
             "type": "float32",
             "value": collection.prim_collection_properties.m_fMass,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"]["m_fFriction"] = {
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"]["m_fFriction"] = {
             "type": "float32",
             "value": collection.prim_collection_properties.m_fFriction,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_fRestitution"
         ] = {
             "type": "float32",
             "value": collection.prim_collection_properties.m_fRestitution,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_fLinearDampening"
         ] = {
             "type": "float32",
             "value": collection.prim_collection_properties.m_fLinearDampening,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_fAngularDampening"
         ] = {
             "type": "float32",
             "value": collection.prim_collection_properties.m_fAngularDampening,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_fSleepEnergyThreshold"
         ] = {
             "type": "float32",
             "value": collection.prim_collection_properties.m_fSleepEnergyThreshold,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"]["m_ePriority"] = {
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"]["m_ePriority"] = {
             "type": "ECollisionPriority",
             "value": collection.prim_collection_properties.m_ePriority,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"]["m_eCCD"] = {
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"]["m_eCCD"] = {
             "type": "ECCDUsage",
             "value": collection.prim_collection_properties.m_eCCD,
         }
-        geomentity_json["entities"]["2ed3aa8cc1e0b74f"]["properties"][
+        geomentity_json["subEntities"]["2ed3aa8cc1e0b74f"]["properties"][
             "m_eCenterOfMass"
         ] = {
             "type": "ECOMUsage",
@@ -1885,7 +2037,7 @@ def write_geomentity(
         json.dump(geomentity_json, f, ensure_ascii=False, indent=4)
 
 
-def write_prim_meta(output_path, materials):
+def write_prim_meta(prim_path, materials):
     meta_json = {
         "hash_value": "000D4DE6CA5229F8",
         "hash_offset": 8693330,
@@ -1904,5 +2056,8 @@ def write_prim_meta(output_path, materials):
                 meta_json["hash_reference_data"].append(
                     {"hash": materials[m]["ioi_path"], "flag": "5F"}
                 )
-    with open(output_path, "w", encoding="utf-8") as f:
+    with open(prim_path + ".meta.json", "w", encoding="utf-8") as f:
         json.dump(meta_json, f, ensure_ascii=False, indent=4)
+    write_metadata(
+        prim_path, "PRIM", [(r["hash"], r["flag"]) for r in meta_json["hash_reference_data"]]
+    )

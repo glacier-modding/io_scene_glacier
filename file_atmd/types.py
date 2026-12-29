@@ -1,0 +1,218 @@
+"""
+Event data types of ATMD files (ZAMDTake), from HITMAN 3's type information:
+every type that the game's ATMD files use.
+"""
+
+# name: (size, alignment, [(field, type, offset)])
+TYPES = {
+    'SFootIKEventData': (
+        4,
+        4,
+        [('m_Foot', 'SFootIKEventData.EFoot', 0)],
+    ),
+    'ZHM5AgilityEventConsumer.SAgilityEventData': (
+        4,
+        4,
+        [('m_nEvent', 'ZHM5AgilityEventConsumer.EEvent', 0)],
+    ),
+    'ZHM5AudioEventConsumer.SAudioAnimationEventData': (
+        16,
+        4,
+        [
+            ('m_pAudioEventRes', 'ZResourcePtr', 0),
+            ('m_fAttenuation', 'float32', 8),
+            ('m_fPitch', 'float32', 12),
+        ],
+    ),
+    'ZHM5BodySoundEventConsumer.SBodySoundEventData': (
+        4,
+        4,
+        [('m_nEvent', 'ZHM5BodySoundEventConsumer.EAnimSoundBody', 0)],
+    ),
+    'ZHM5CloseCombatEventConsumer.SCloseCombatSoundEventData': (
+        12,
+        4,
+        [
+            ('m_nEvent', 'EHM5SoundCloseCombatEvent', 0),
+            ('m_fAttenuation', 'float32', 4),
+            ('m_fPitch', 'float32', 8),
+        ],
+    ),
+    'ZHM5CrowdEventConsumer.SCrowdSoundEventData': (
+        16,
+        4,
+        [
+            ('m_pAudioEventRes', 'ZResourcePtr', 0),
+            ('m_fAttenuation', 'float32', 8),
+            ('m_fPitch', 'float32', 12),
+        ],
+    ),
+    'ZHM5CrowdGenericEventConsumer.SCrowdSoundGenericEventData': (
+        4,
+        4,
+        [('m_nEvent', 'ZHM5CrowdGenericEventConsumer.EEvent', 0)],
+    ),
+    'ZHM5FootstepEventConsumer.SFootstepSoundEventData': (
+        4,
+        4,
+        [('m_nEvent', 'EHM5SoundFootstepEvent', 0)],
+    ),
+    'ZHM5GenericEventConsumer.SGenericEventData': (
+        4,
+        4,
+        [('m_nEvent', 'ZHM5GenericEventConsumer.EEvent', 0)],
+    ),
+    'ZHM5HIKEventConsumer.SZHM5HIKEventData': (
+        8,
+        4,
+        [
+            ('m_nEffector', 'ZHM5HIKEventConsumer.EEffector', 0),
+            ('m_nBlend', 'ZHM5HIKEventConsumer.EBlend', 4),
+        ],
+    ),
+    'ZHM5ItemInteractionEventConsumer.SItemInteractionEventData': (
+        4,
+        4,
+        [
+            ('m_nEvent', 'ZHM5ItemInteractionEventConsumer.EHM5SoundItemInteractionEvent', 0),
+        ],
+    ),
+    'ZHM5WeaponEventConsumer.SWeaponEventData': (
+        4,
+        4,
+        [('m_nEvent', 'ZHM5WeaponEventConsumer.EAnimWeapon', 0)],
+    ),
+    'ZInteractionEventConsumer.SInteractionEventData': (
+        4,
+        4,
+        [('m_nEvent', 'ZInteractionEventConsumer.EEvent', 0)],
+    ),
+}
+
+# name: [(value name, value)]
+ENUMS = {
+    'EHM5SoundCloseCombatEvent': [
+        ('ECCE_PUNCH_FACE', 0),
+        ('ECCE_PUNCH_BODY', 1),
+        ('ECCE_ATTACK_ELBOW', 2),
+        ('ECCE_ATTACK_KNEE', 3),
+        ('ECCE_ATTACK_KICK', 4),
+        ('ECCE_SWOOSH_SHORT', 5),
+        ('ECCE_SWOOSH_LONG', 6),
+        ('ECCE_CLOTH_SWOOSH', 7),
+        ('ECCE_CLOTH_RUSTLE', 8),
+        ('ECCE_CLOTH_STRETCH', 9),
+        ('ECCE_GRAB', 10),
+        ('ECCE_BONE_BREAK', 11),
+        ('ECCE_NECK_SNAP', 12),
+        ('ECCE_BODY_FALL', 13),
+        ('ECCE_SKULL_CRACK', 14),
+        ('ECCE_ANY', 15),
+    ],
+    'EHM5SoundFootstepEvent': [
+        ('EFSE_START', 0),
+        ('EFSE_STOP', 1),
+        ('EFSE_LEFT', 2),
+        ('EFSE_RIGHT', 3),
+        ('EFSE_TURN', 4),
+        ('EFSE_SLIDE', 5),
+        ('EFSE_JUMP', 6),
+        ('EFSE_LAND', 7),
+    ],
+    'SFootIKEventData.EFoot': [
+        ('eLeft', 0),
+        ('eRight', 1),
+        ('eBoth', 2),
+    ],
+    'ZHM5AgilityEventConsumer.EEvent': [
+        ('EAE_LEFTHAND', 0),
+        ('EAE_RIGHTHAND', 1),
+        ('EAE_LEFTLEG', 2),
+        ('EAE_RIGHTLEG', 3),
+    ],
+    'ZHM5BodySoundEventConsumer.EAnimSoundBody': [
+        ('eHM5AnimSoundBody_Buttocks', 0),
+        ('eHM5AnimSoundBody_Back', 1),
+        ('eHM5AnimSoundBody_Head', 2),
+        ('eHM5AnimSoundBody_Knee_L', 3),
+        ('eHM5AnimSoundBody_Knee_R', 4),
+        ('eHM5AnimSoundBody_Elbow_L', 5),
+        ('eHM5AnimSoundBody_Elbow_R', 6),
+        ('eHM5AnimSoundBody_Hand_L', 7),
+        ('eHM5AnimSoundBody_Hand_R', 8),
+        ('eHM5AnimSoundBody_Foot_L', 9),
+        ('eHM5AnimSoundBody_Foot_R', 10),
+        ('eHM5AnimSoundBody_Shoulder_L', 11),
+        ('eHM5AnimSoundBody_Shoulder_R', 12),
+        ('eHM5AnimSoundBody_RollFwd', 13),
+        ('eHM5AnimSoundBody_RollSide', 14),
+    ],
+    'ZHM5CrowdGenericEventConsumer.EEvent': [
+        ('eFootstep', 0),
+        ('eClothRustle', 1),
+        ('ePushReaction', 2),
+        ('ePanic', 3),
+        ('eGeneric00', 4),
+        ('eGeneric01', 5),
+        ('eGeneric02', 6),
+        ('eGeneric03', 7),
+    ],
+    'ZHM5GenericEventConsumer.EEvent': [
+        ('eGeneric00', 0),
+        ('eGeneric01', 1),
+        ('eGeneric02', 2),
+        ('eGeneric03', 3),
+        ('eGeneric04', 4),
+        ('eGeneric05', 5),
+        ('eGeneric06', 6),
+        ('eGeneric07', 7),
+    ],
+    'ZHM5HIKEventConsumer.EBlend': [
+        ('eBlendIn', 0),
+        ('eBlendOut', 1),
+        ('eInstantOn', 2),
+        ('eInstantOff', 3),
+    ],
+    'ZHM5HIKEventConsumer.EEffector': [
+        ('eLeftHand', 0),
+        ('eRightHand', 1),
+    ],
+    'ZHM5ItemInteractionEventConsumer.EHM5SoundItemInteractionEvent': [
+        ('EIIE_ItemImpactBack', 0),
+        ('EIIE_ItemImpactFront', 1),
+        ('EIIE_ImpactLow', 2),
+        ('EIIE_ItemPullOut', 3),
+        ('EIIE_ItemOnDeadlyThrow', 4),
+        ('EIIE_ItemSlitThroat', 5),
+        ('EIIE_ItemSoundGeneric01', 6),
+        ('EIIE_ItemSoundGeneric02', 7),
+        ('EIIE_ItemSoundGeneric03', 8),
+    ],
+    'ZHM5WeaponEventConsumer.EAnimWeapon': [
+        ('eHM5Weapon_HideClip', 0),
+        ('eHM5Weapon_ShowClip', 1),
+        ('eHM5Weapon_SpawnPhysicsClip', 2),
+        ('eHM5Weapon_EjectCartridge', 3),
+    ],
+    'ZInteractionEventConsumer.EEvent': [
+        ('eActivate', 0),
+        ('eRH_Place', 1),
+        ('eRH_Retrieve', 2),
+        ('eRH_Swap', 3),
+        ('eRH_Show', 4),
+        ('eRH_Hide', 5),
+        ('eLH_Place', 6),
+        ('eLH_Retrieve', 7),
+        ('eLH_Swap', 8),
+        ('eLH_Show', 9),
+        ('eLH_Hide', 10),
+        ('eObjectEvent01', 11),
+        ('eObjectEvent02', 12),
+        ('eObjectEvent03', 13),
+        ('eObjectEvent04', 14),
+        ('eSoundEvent01', 15),
+        ('eSoundEvent02', 16),
+        ('eSoundEvent03', 17),
+        ('eSoundEvent04', 18),
+    ],
+}

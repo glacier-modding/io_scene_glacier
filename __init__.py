@@ -13,6 +13,12 @@ from . import file_prim
 from . import file_aloc
 from . import file_mjba
 from . import file_borg
+from . import file_sequence
+from . import file_mrtr
+from . import file_vtxd
+from . import file_outfit
+from . import file_aibt
+from . import editor_link
 
 
 from bpy.props import (
@@ -117,6 +123,12 @@ modules = [
     file_aloc,
     file_mjba,
     file_borg,
+    file_sequence,
+    file_mrtr,
+    file_vtxd,
+    file_outfit,
+    file_aibt,
+    editor_link,
 ]
 
 

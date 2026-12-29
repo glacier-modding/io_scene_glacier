@@ -2,6 +2,19 @@ import os
 import sys
 
 
+def _is_64_bit(br):
+    """Whether the rig at the start of br uses 64 bit offsets"""
+    start = br.tell()
+    try:
+        hierarchy_offset = br.readUInt64()
+        br.seek(hierarchy_offset + 8)
+        return br.readUInt64() == 0x10
+    except Exception:
+        return False
+    finally:
+        br.seek(start)
+
+
 class MorphemeRig:
     def __init__(self):
         self.blend_frame_orientation = [0, 0, 0, 1]
@@ -14,28 +27,28 @@ class MorphemeRig:
 
     def read(self, br):
         self.blend_frame_orientation = br.readFloatVec(4)
-        hierarchy_offset = br.readUInt64()
-        self.trajectory_bone_index = br.readUInt()
-        self.character_root_bone_index = br.readUInt()
-
-        bone_name_map_offset = br.readUInt64()
-        bone_quaternions_offset = br.readUInt64()
-        bone_positions_offset = br.readUInt64()
-
-        spu_memory_requirements = (
-            br.readUInt()
-        )  # is always the same as the quats offset
-        br.seekBy(0x4)
-
-        global_id_to_rig_id_offset = br.readUInt64()  # always 0
-        global_id_to_rig_id_count = br.readUInt()  # always 0
-        br.seekBy(0x4)
+        # HITMAN 3 rigs have 64 bit offsets, Absolution ones 32 bit offsets
+        self.pointer_size = 8 if _is_64_bit(br) else 4
+        if self.pointer_size == 8:
+            hierarchy_offset = br.readUInt64()
+            self.trajectory_bone_index = br.readUInt()
+            self.character_root_bone_index = br.readUInt()
+            bone_name_map_offset = br.readUInt64()
+            bone_quaternions_offset = br.readUInt64()
+            bone_positions_offset = br.readUInt64()
+        else:
+            hierarchy_offset = br.readUInt()
+            self.trajectory_bone_index = br.readUInt()
+            self.character_root_bone_index = br.readUInt()
+            bone_name_map_offset = br.readUInt()
+            bone_quaternions_offset = br.readUInt()
+            bone_positions_offset = br.readUInt()
 
         br.seek(hierarchy_offset)
-        self.hierarchy.read(br)
+        self.hierarchy.read(br, self.pointer_size)
 
         br.seek(bone_name_map_offset)
-        self.bone_name_map.read(br)
+        self.bone_name_map.read(br, self.pointer_size)
 
         bone_count = len(self.hierarchy.bone_parents)
 
@@ -87,13 +100,16 @@ class Hierarchy:
     def __init__(self):
         self.bone_parents = []
 
-    def read(self, br):
+    def read(self, br, pointer_size=8):
+        base_offset = br.tell()
         num_entries = br.readUInt()
-        br.seekBy(0x4)
-        bone_parents_offset = br.readUInt64()
-        br.seekBy(
-            bone_parents_offset - 0x10
-        )  # the offset is relative to the offset of the num_entries
+        if pointer_size == 8:
+            br.seekBy(0x4)
+            bone_parents_offset = br.readUInt64()
+        else:
+            bone_parents_offset = br.readUInt()
+        # the offset is relative to the offset of the num_entries
+        br.seek(base_offset + bone_parents_offset)
         self.bone_parents = br.readIntVec(num_entries)
 
     def write(self, br):
@@ -136,13 +152,14 @@ class StringTable:
         self.data = []
         self.ids = []
 
-    def read(self, br):
+    def read(self, br, pointer_size=8):
         base_offset = br.tell()
         num_entries = br.readUInt()
         data_length = br.readUInt()
-        ids_offset = br.readUInt64() + base_offset
-        offsets_offset = br.readUInt64() + base_offset
-        data_offset = br.readUInt64() + base_offset
+        read_offset = br.readUInt64 if pointer_size == 8 else br.readUInt
+        ids_offset = read_offset() + base_offset
+        offsets_offset = read_offset() + base_offset
+        data_offset = read_offset() + base_offset
 
         br.seek(ids_offset)
         self.ids = br.readUIntVec(num_entries)
